@@ -1,3 +1,19 @@
+## 1.1.0
+
+- **5-Platform Native Multipart (Chunked) Download Engine**:
+  - Enabled by default (`enabled = true`, `threadsPerTask = 3`) across **Android (Kotlin)**, **iOS (Swift)**, **macOS (Swift)**, **Windows (C++ WinHTTP)**, and **Linux (C++ libcurl)**.
+  - Implements zero-off-by-one chunk planning (even split & work-stealing chunk pool up to 1024 chunks), Range capability probing (`rangeGet` with direct `200 OK` stream reuse, `headFirst`, `headOnly`), `Accept-Encoding: identity`, and thread-safe positional writes (`FileChannel.write(buf, pos)` on Android, `pwrite` + `pthread_rwlock_t` on Apple, per-chunk Win32 `CreateFileW`/`SetFilePointerEx`/`WriteFile` on Windows, and POSIX `pwrite` on Linux) with zero merge step and 1x disk space.
+  - Adds atomic `.part.meta` sidecar persistence for accurate chunk-level pause/resume checkpoints without preallocation progress inflation, `If-Range`/`ETag`/`Last-Modified` consistency validation with automatic reset on remote file change, and per-chunk exponential backoff retries.
+- **Production-Grade Extended Configuration & Observability**:
+  - Added `MultipartProbeStrategy`, `DownloadChunkStatus`, `MultipartDownloadConfig`, and `DownloadChunk` models.
+  - Extended `DownloaderConfig` with `multipartConfig`, `maxTotalConnections` (global HTTP connection permit pool), `maxBytesPerSecond` (global token-bucket bandwidth throttling), `bufferSizeBytes`, `checkDiskSpace` (pre-download free-space check returning `insufficient_storage`), and `maxRedirects`; updated default `userAgent` to `XueHuaNativeBackgroundDownloader/1.1.0`.
+  - Extended `DownloadRequest` with per-task overrides (`multipartConfig`, `maxBytesPerSecond`, `retryBaseDelayMs`, `expectedFileSize`).
+  - Extended `DownloadTask` (`isMultipart`, `chunkCount`, `activeChunkCount`, `chunks`) and `DownloaderCapabilities` (`supportsMultipartDownload`, `maxThreadsPerTask`, `supportsBandwidthThrottling`) with full backward compatibility.
+- **Documentation, Bilingual Comments & Tests**:
+  - Added comprehensive Chinese/English bilingual API documentation comments across Dart (`///`), Kotlin (`/** */`), Swift (`///`), and C++ (`/** */`).
+  - Updated example dashboard with Multipart Download toggle, Threads Per Task slider, capability chip, and per-chunk progress visualization while preserving all `flutter_driver` keys and assertions.
+  - Expanded Dart, Android, Windows, Linux, and local-`HttpServer` integration test coverage.
+
 ## 1.0.10
 
 - Android: refactor `XueHuaDownloadForegroundService` and `XueHuaNaviteBackgroundDownloaderPlugin` lifecycle coordination to prevent `ForegroundServiceDidNotStartInTimeException`, Android 12+ `BackgroundServiceStartNotAllowedException`, and foreground service leaks (never send `ACTION_STOP` when idle, update summary notifications in place while running, serialize stops onto the main thread with state double-checking, defer stops until `startForeground()` fulfills the system contract, return `START_NOT_STICKY`, handle null intents and `startForeground()` errors via `stopSelf(startId)`, and override Android 15+ `onTimeout(startId, fgsType)`).

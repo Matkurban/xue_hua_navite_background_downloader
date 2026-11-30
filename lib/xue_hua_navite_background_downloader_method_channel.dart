@@ -9,16 +9,22 @@ import 'src/models/downloader_capabilities.dart';
 import 'src/models/downloader_config.dart';
 import 'xue_hua_navite_background_downloader_platform_interface.dart';
 
+/// 基于 [MethodChannel] 与 [EventChannel] 的 [XueHuaNaviteBackgroundDownloaderPlatform] 默认实现。
+///
 /// An implementation of [XueHuaNaviteBackgroundDownloaderPlatform] that uses
 /// a [MethodChannel] for commands and an [EventChannel] for real-time task updates.
 class MethodChannelXueHuaNaviteBackgroundDownloader
     extends XueHuaNaviteBackgroundDownloaderPlatform {
+  /// 用于调用原生下载器控制指令的方法通道。
+  ///
   /// The method channel used to invoke native downloader operations.
   @visibleForTesting
   final MethodChannel methodChannel = const MethodChannel(
     'com.kurban.xue_hua_navite_background_downloader/methods',
   );
 
+  /// 用于接收原生端实时 [DownloadTask] 进度与状态更新的事件通道。
+  ///
   /// The event channel used to receive real-time [DownloadTask] updates from native code.
   @visibleForTesting
   final EventChannel eventChannel = const EventChannel(
@@ -202,6 +208,12 @@ class MethodChannelXueHuaNaviteBackgroundDownloader
     return _parseTaskList(list);
   }
 
+  /// 将平台通道返回的原始任务列表解析为强类型 [DownloadTask] 列表。
+  ///
+  /// Parses a raw platform channel list into a typed list of [DownloadTask] instances.
+  ///
+  /// - [rawList]：原始对象列表，可为空。/ Raw list returned from the method channel, may be null.
+  /// 返回 / Returns: 解析后的 [DownloadTask] 列表。/ Parsed list of [DownloadTask] items.
   List<DownloadTask> _parseTaskList(List<Object?>? rawList) {
     if (rawList == null) return const <DownloadTask>[];
     return rawList

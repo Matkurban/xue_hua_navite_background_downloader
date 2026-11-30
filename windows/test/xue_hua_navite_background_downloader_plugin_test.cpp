@@ -33,6 +33,19 @@ TEST(XueHuaNaviteBackgroundDownloaderPlugin, GetCapabilities) {
   ASSERT_NE(store, result_map.end());
   const auto& store_path = std::get<std::string>(store->second);
   EXPECT_NE(store_path.find("xue_hua_downloader_tasks.tsv"), std::string::npos);
+
+  auto mp = result_map.find(flutter::EncodableValue("supportsMultipartDownload"));
+  ASSERT_NE(mp, result_map.end());
+  EXPECT_TRUE(std::get<bool>(mp->second));
+
+  auto max_threads = result_map.find(flutter::EncodableValue("maxThreadsPerTask"));
+  ASSERT_NE(max_threads, result_map.end());
+  EXPECT_EQ(std::get<int32_t>(max_threads->second), 16);
+
+  auto throttle =
+      result_map.find(flutter::EncodableValue("supportsBandwidthThrottling"));
+  ASSERT_NE(throttle, result_map.end());
+  EXPECT_TRUE(std::get<bool>(throttle->second));
 }
 
 }  // namespace test

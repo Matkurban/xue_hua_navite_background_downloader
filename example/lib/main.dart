@@ -103,6 +103,8 @@ class _DownloaderDashboardPageState extends State<DownloaderDashboardPage> {
 
   int _maxConcurrentTasks = 3;
   bool _enableNotifications = true;
+  bool _multipartEnabled = true;
+  int _threadsPerTask = 3;
   bool _requiresUnmetered = false;
   DownloadPriority _selectedPriority = DownloadPriority.normal;
   DownloadConflictResolution _selectedConflict =
@@ -127,6 +129,10 @@ class _DownloaderDashboardPageState extends State<DownloaderDashboardPage> {
           readTimeoutMs: 30000,
           progressUpdateIntervalMs: 200,
           enableNotifications: _enableNotifications,
+          multipartConfig: MultipartDownloadConfig(
+            enabled: _multipartEnabled,
+            threadsPerTask: _threadsPerTask,
+          ),
         ),
       );
       final caps = await _downloader.getCapabilities();
@@ -167,12 +173,16 @@ class _DownloaderDashboardPageState extends State<DownloaderDashboardPage> {
       DownloaderConfig(
         maxConcurrentTasks: _maxConcurrentTasks,
         enableNotifications: _enableNotifications,
+        multipartConfig: MultipartDownloadConfig(
+          enabled: _multipartEnabled,
+          threadsPerTask: _threadsPerTask,
+        ),
       ),
     );
     if (!mounted) return;
     setState(() {
       _statusBanner =
-          'Updated config: maxConcurrentTasks=$_maxConcurrentTasks, notifications=$_enableNotifications';
+          'Updated config: maxConcurrentTasks=$_maxConcurrentTasks, notifications=$_enableNotifications, multipart=$_multipartEnabled ($_threadsPerTask threads)';
     });
   }
 
@@ -516,6 +526,14 @@ class _DownloaderDashboardPageState extends State<DownloaderDashboardPage> {
                   label: 'MD5 / SHA-256 Checksum',
                   supported: caps.supportsChecksumVerification,
                 ),
+                _CapabilityChip(
+                  label: 'Multipart (Max ${caps.maxThreadsPerTask} Threads)',
+                  supported: caps.supportsMultipartDownload,
+                ),
+                _CapabilityChip(
+                  label: 'Bandwidth Throttling',
+                  supported: caps.supportsBandwidthThrottling,
+                ),
               ],
             ),
           ],
@@ -596,6 +614,52 @@ class _DownloaderDashboardPageState extends State<DownloaderDashboardPage> {
                   },
                 ),
                 const Text('Notifications'),
+              ],
+            ),
+            const SizedBox(height: 6),
+            Row(
+              children: <Widget>[
+                Switch(
+                  key: const ValueKey<String>('multipart-switch'),
+                  value: _multipartEnabled,
+                  onChanged: (val) {
+                    setState(() {
+                      _multipartEnabled = val;
+                    });
+                    _applyConfiguration();
+                  },
+                ),
+                const Text('Multipart'),
+                const SizedBox(width: 12),
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: <Widget>[
+                      Text(
+                        'Threads Per Task: $_threadsPerTask',
+                        key: const ValueKey<String>('threads-per-task-label'),
+                      ),
+                      Slider(
+                        key: const ValueKey<String>('threads-per-task-slider'),
+                        value: _threadsPerTask.toDouble(),
+                        min: 1,
+                        max: 8,
+                        divisions: 7,
+                        label: '$_threadsPerTask',
+                        onChanged: _multipartEnabled
+                            ? (value) {
+                                setState(() {
+                                  _threadsPerTask = value.round();
+                                });
+                              }
+                            : null,
+                        onChangeEnd: _multipartEnabled
+                            ? (_) => _applyConfiguration()
+                            : null,
+                      ),
+                    ],
+                  ),
+                ),
               ],
             ),
             const SizedBox(height: 8),
@@ -892,6 +956,29 @@ class _DownloaderDashboardPageState extends State<DownloaderDashboardPage> {
               minHeight: 8,
               borderRadius: BorderRadius.circular(4),
             ),
+            if (task.isMultipart && task.chunks.isNotEmpty) ...<Widget>[
+              const SizedBox(height: 6),
+              Row(
+                children: task.chunks
+                    .map(
+                      (chunk) => Expanded(
+                        child: Padding(
+                          padding: const EdgeInsets.symmetric(horizontal: 1.5),
+                          child: Tooltip(
+                            message:
+                                'Chunk #${chunk.index + 1}: ${(chunk.progress * 100).toStringAsFixed(0)}% (${chunk.status.name})',
+                            child: LinearProgressIndicator(
+                              value: chunk.progress,
+                              minHeight: 4,
+                              borderRadius: BorderRadius.circular(2),
+                            ),
+                          ),
+                        ),
+                      ),
+                    )
+                    .toList(),
+              ),
+            ],
             const SizedBox(height: 8),
             Wrap(
               spacing: 16,
@@ -901,6 +988,11 @@ class _DownloaderDashboardPageState extends State<DownloaderDashboardPage> {
                   'Progress: ${pct.toStringAsFixed(1)}% (${_formatBytes(task.downloadedBytes)} / ${task.totalBytes > 0 ? _formatBytes(task.totalBytes) : "?"})',
                   key: ValueKey<String>('progress-${task.fileName}'),
                 ),
+                if (task.isMultipart)
+                  Text(
+                    'Chunks: ${task.activeChunkCount}/${task.chunkCount}',
+                    style: Theme.of(context).textTheme.bodySmall,
+                  ),
                 if (task.status == DownloadStatus.running)
                   Text('Speed: ${_formatBytes(task.bytesPerSecond.round())}/s'),
                 if (task.estimatedRemaining != null &&

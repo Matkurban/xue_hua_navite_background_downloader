@@ -10,8 +10,9 @@ Provide idiomatic integration patterns, platform setup rules, and best practices
 
 ## Guidelines
 
-* Always use the singleton `XueHuaNaviteBackgroundDownloader.instance` to configure global concurrency and manage download tasks.
+* Always use the singleton `XueHuaNaviteBackgroundDownloader.instance` to configure global concurrency, multipart chunked downloading (v1.1.0+, enabled with 3 threads by default), and manage download tasks.
 * Call `configure(DownloaderConfig(...))` and `getAllTasks()` during application startup (`initState` or service initialization) to restore persisted tasks from local storage after an app restart.
+* Customize global parallel chunking via `DownloaderConfig.multipartConfig` (`MultipartDownloadConfig`) or override per task via `DownloadRequest.multipartConfig`; inspect live chunk progress via `DownloadTask.isMultipart`, `chunkCount`, `activeChunkCount`, and `chunks`.
 * Call `requestNotificationPermission()` before enqueuing downloads if `enableNotifications: true` is used on Android 13+ (API 33+), iOS, or macOS.
 * Subscribe to `XueHuaNaviteBackgroundDownloader.instance.taskUpdates` (or `watchTask(taskId)` / `watchGroup(group)`) to receive throttled real-time progress, speed (`bytesPerSecond`), and ETA (`estimatedRemaining`) updates, and always cancel the `StreamSubscription` in `dispose()`.
 * Pass an empty string `''` for `saveDirectory` in `DownloadRequest` if you want the native engine to automatically resolve the platform's default download directory (inspectable via `getCapabilities()`).
@@ -44,6 +45,14 @@ class DownloadController {
     await _downloader.configure(
       const DownloaderConfig(
         maxConcurrentTasks: 3,
+        maxTotalConnections: 12,
+        maxBytesPerSecond: 0,
+        checkDiskSpace: true,
+        multipartConfig: MultipartDownloadConfig(
+          enabled: true,
+          threadsPerTask: 3,
+          probeStrategy: MultipartProbeStrategy.rangeGet,
+        ),
         connectTimeoutMs: 15000,
         readTimeoutMs: 30000,
         progressUpdateIntervalMs: 250,

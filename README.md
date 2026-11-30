@@ -24,7 +24,10 @@ A native multi-task background downloader plugin for Flutter across **Android, i
 | Feature | Android | iOS | macOS | Windows | Linux |
 | :--- | :---: | :---: | :---: | :---: | :---: |
 | Multi-Task Priority Queue | ✅ | ✅ | ✅ | ✅ | ✅ |
-| Disk Task Persistence | ✅ | ✅ | ✅ | ✅ | ✅ |
+| Parallel Multipart Download (Default 3 Threads) | ✅ | ✅ | ✅ | ✅ | ✅ |
+| Global & Per-Task Bandwidth Throttling | ✅ | ✅ | ✅ | ✅ | ✅ |
+| Disk Space Pre-Check & Preallocation | ✅ | ✅ | ✅ | ✅ | ✅ |
+| Disk Task Persistence & `.part.meta` Checkpoints | ✅ | ✅ | ✅ | ✅ | ✅ |
 | HTTP `Range` Pause & Resume | ✅ | ✅ | ✅ | ✅ | ✅ |
 | System Progress Notifications | ✅ | ✅ | ✅ | ✅ | ✅ |
 | MD5 / SHA-256 Verification | ✅ | ✅ | ✅ | ✅ | ✅ |
@@ -36,7 +39,7 @@ Add `xue_hua_navite_background_downloader` to your `pubspec.yaml`:
 
 ```yaml
 dependencies:
-  xue_hua_navite_background_downloader: ^1.0.0
+  xue_hua_navite_background_downloader: ^1.1.0
 ```
 
 ### Installing the Bundled AI Agent Skill
@@ -105,10 +108,20 @@ import 'package:xue_hua_navite_background_downloader/xue_hua_navite_background_d
 final downloader = XueHuaNaviteBackgroundDownloader.instance;
 
 Future<void> setupDownloader() async {
-  // 1. Configure global concurrency and notification channel
+  // 1. Configure global concurrency, multipart chunking (enabled with 3 threads by default), and limits
   await downloader.configure(
     const DownloaderConfig(
       maxConcurrentTasks: 3,
+      maxTotalConnections: 12,
+      maxBytesPerSecond: 0, // 0 = unlimited
+      checkDiskSpace: true,
+      maxRedirects: 10,
+      multipartConfig: MultipartDownloadConfig(
+        enabled: true,
+        threadsPerTask: 3,
+        minFileSizeBytes: 2 * 1024 * 1024,
+        probeStrategy: MultipartProbeStrategy.rangeGet,
+      ),
       connectTimeoutMs: 15000,
       readTimeoutMs: 30000,
       progressUpdateIntervalMs: 250,

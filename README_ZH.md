@@ -24,7 +24,10 @@
 | 功能特性 | Android | iOS | macOS | Windows | Linux |
 | :--- | :---: | :---: | :---: | :---: | :---: |
 | 多任务优先级并发队列 | ✅ | ✅ | ✅ | ✅ | ✅ |
-| 本地磁盘跨重启持久化 | ✅ | ✅ | ✅ | ✅ | ✅ |
+| 五端原生多线程分片下载（默认 3 线程） | ✅ | ✅ | ✅ | ✅ | ✅ |
+| 全局与单任务令牌桶带宽限速 | ✅ | ✅ | ✅ | ✅ | ✅ |
+| 磁盘空间预检与 `.part` 文件预分配 | ✅ | ✅ | ✅ | ✅ | ✅ |
+| 本地持久化队列与 `.part.meta` 分片断点 | ✅ | ✅ | ✅ | ✅ | ✅ |
 | HTTP `Range` 暂停与断点续传 | ✅ | ✅ | ✅ | ✅ | ✅ |
 | 系统级通知栏进度/完成提醒 | ✅ | ✅ | ✅ | ✅ | ✅ |
 | MD5 / SHA-256 文件校验 | ✅ | ✅ | ✅ | ✅ | ✅ |
@@ -36,7 +39,7 @@
 
 ```yaml
 dependencies:
-  xue_hua_navite_background_downloader: ^1.0.0
+  xue_hua_navite_background_downloader: ^1.1.0
 ```
 
 ### 安装随包分发的 AI Agent Skill
@@ -105,10 +108,20 @@ import 'package:xue_hua_navite_background_downloader/xue_hua_navite_background_d
 final downloader = XueHuaNaviteBackgroundDownloader.instance;
 
 Future<void> setupDownloader() async {
-  // 1. 配置全局最大并发数、超时时间及通知开关
+  // 1. 配置全局最大并发数、分片多线程下载（默认开启 3 线程）、连接池与限速
   await downloader.configure(
     const DownloaderConfig(
       maxConcurrentTasks: 3,
+      maxTotalConnections: 12,
+      maxBytesPerSecond: 0, // 0 表示不限速
+      checkDiskSpace: true,
+      maxRedirects: 10,
+      multipartConfig: MultipartDownloadConfig(
+        enabled: true,
+        threadsPerTask: 3,
+        minFileSizeBytes: 2 * 1024 * 1024,
+        probeStrategy: MultipartProbeStrategy.rangeGet,
+      ),
       connectTimeoutMs: 15000,
       readTimeoutMs: 30000,
       progressUpdateIntervalMs: 250,
