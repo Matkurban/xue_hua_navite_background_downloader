@@ -125,9 +125,12 @@ void main() {
       final stillPausedProgress = await _progress(driver, holdFile);
       expect(stillPausedProgress, contains('Progress:'));
       expect(stillPausedProgress.contains('(0 B'), isFalse);
-      final pausedPct = RegExp(r'Progress:\s*([\d.]+)%').firstMatch(pausedAt)?.group(1);
-      final stillPct =
-          RegExp(r'Progress:\s*([\d.]+)%').firstMatch(stillPausedProgress)?.group(1);
+      final pausedPct = RegExp(r'Progress:\s*([\d.]+)%')
+          .firstMatch(pausedAt)
+          ?.group(1);
+      final stillPct = RegExp(r'Progress:\s*([\d.]+)%')
+          .firstMatch(stillPausedProgress)
+          ?.group(1);
       expect(stillPct, pausedPct);
 
       await _tap(driver, 'resume-$holdFile');

@@ -111,19 +111,25 @@ void main() {
         .setMockMethodCallHandler(channel, null);
   });
 
-  test('getCapabilities parses native capabilities including v1.1.0 fields', () async {
-    final caps = await platform.getCapabilities();
-    expect(caps.platform, 'macos');
-    expect(caps.supportsPauseResume, isTrue);
-    expect(caps.supportsPersistence, isTrue);
-    expect(caps.defaultDownloadDirectory, '/tmp/downloads');
-    expect(caps.taskStorePath, '/tmp/xue_hua_background_downloader/tasks.json');
-    expect(caps.supportsMultipartDownload, isTrue);
-    expect(caps.maxThreadsPerTask, 16);
-    expect(caps.supportsBandwidthThrottling, isTrue);
-    expect(caps.toMap()['taskStorePath'], caps.taskStorePath);
-    expect(caps.toMap()['supportsMultipartDownload'], isTrue);
-  });
+  test(
+    'getCapabilities parses native capabilities including v1.1.0 fields',
+    () async {
+      final caps = await platform.getCapabilities();
+      expect(caps.platform, 'macos');
+      expect(caps.supportsPauseResume, isTrue);
+      expect(caps.supportsPersistence, isTrue);
+      expect(caps.defaultDownloadDirectory, '/tmp/downloads');
+      expect(
+        caps.taskStorePath,
+        '/tmp/xue_hua_background_downloader/tasks.json',
+      );
+      expect(caps.supportsMultipartDownload, isTrue);
+      expect(caps.maxThreadsPerTask, 16);
+      expect(caps.supportsBandwidthThrottling, isTrue);
+      expect(caps.toMap()['taskStorePath'], caps.taskStorePath);
+      expect(caps.toMap()['supportsMultipartDownload'], isTrue);
+    },
+  );
 
   test('legacy capabilities map omits v1.1.0 fields safely', () {
     final caps = DownloaderCapabilities.fromMap(<Object?, Object?>{
@@ -137,35 +143,38 @@ void main() {
     expect(caps.toMap()['taskStorePath'], isEmpty);
   });
 
-  test('configure sends v1.1.0 multipart and extended fields over channel', () async {
-    await platform.configure(
-      const DownloaderConfig(
-        maxConcurrentTasks: 4,
-        maxTotalConnections: 16,
-        maxBytesPerSecond: 2 * 1024 * 1024,
-        bufferSizeBytes: 128 * 1024,
-        checkDiskSpace: false,
-        maxRedirects: 6,
-        multipartConfig: MultipartDownloadConfig(
-          enabled: true,
-          threadsPerTask: 4,
-          probeStrategy: MultipartProbeStrategy.headFirst,
+  test(
+    'configure sends v1.1.0 multipart and extended fields over channel',
+    () async {
+      await platform.configure(
+        const DownloaderConfig(
+          maxConcurrentTasks: 4,
+          maxTotalConnections: 16,
+          maxBytesPerSecond: 2 * 1024 * 1024,
+          bufferSizeBytes: 128 * 1024,
+          checkDiskSpace: false,
+          maxRedirects: 6,
+          multipartConfig: MultipartDownloadConfig(
+            enabled: true,
+            threadsPerTask: 4,
+            probeStrategy: MultipartProbeStrategy.headFirst,
+          ),
         ),
-      ),
-    );
-    expect(log.length, 1);
-    expect(log.first.method, 'configure');
-    final args = log.first.arguments as Map<Object?, Object?>;
-    expect(args['maxTotalConnections'], 16);
-    expect(args['maxBytesPerSecond'], 2 * 1024 * 1024);
-    expect(args['bufferSizeBytes'], 128 * 1024);
-    expect(args['checkDiskSpace'], isFalse);
-    expect(args['maxRedirects'], 6);
-    final mp = args['multipartConfig'] as Map<Object?, Object?>;
-    expect(mp['enabled'], isTrue);
-    expect(mp['threadsPerTask'], 4);
-    expect(mp['probeStrategy'], 'headFirst');
-  });
+      );
+      expect(log.length, 1);
+      expect(log.first.method, 'configure');
+      final args = log.first.arguments as Map<Object?, Object?>;
+      expect(args['maxTotalConnections'], 16);
+      expect(args['maxBytesPerSecond'], 2 * 1024 * 1024);
+      expect(args['bufferSizeBytes'], 128 * 1024);
+      expect(args['checkDiskSpace'], isFalse);
+      expect(args['maxRedirects'], 6);
+      final mp = args['multipartConfig'] as Map<Object?, Object?>;
+      expect(mp['enabled'], isTrue);
+      expect(mp['threadsPerTask'], 4);
+      expect(mp['probeStrategy'], 'headFirst');
+    },
+  );
 
   test(
     'enqueue, pause, resume, and clearCompleted invoke method channel',

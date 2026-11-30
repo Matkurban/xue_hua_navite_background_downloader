@@ -174,53 +174,59 @@ void main() {
   final XueHuaNaviteBackgroundDownloaderPlatform initialPlatform =
       XueHuaNaviteBackgroundDownloaderPlatform.instance;
 
-  test('$MethodChannelXueHuaNaviteBackgroundDownloader is the default instance', () {
-    expect(
-      initialPlatform,
-      isInstanceOf<MethodChannelXueHuaNaviteBackgroundDownloader>(),
-    );
-  });
+  test(
+    '$MethodChannelXueHuaNaviteBackgroundDownloader is the default instance',
+    () {
+      expect(
+        initialPlatform,
+        isInstanceOf<MethodChannelXueHuaNaviteBackgroundDownloader>(),
+      );
+    },
+  );
 
-  test('Full lifecycle via XueHuaNaviteBackgroundDownloader controller', () async {
-    final fakePlatform = FakeXueHuaBackgroundDownloaderPlatform();
-    XueHuaNaviteBackgroundDownloaderPlatform.instance = fakePlatform;
-    final downloader = XueHuaNaviteBackgroundDownloader.instance;
+  test(
+    'Full lifecycle via XueHuaNaviteBackgroundDownloader controller',
+    () async {
+      final fakePlatform = FakeXueHuaBackgroundDownloaderPlatform();
+      XueHuaNaviteBackgroundDownloaderPlatform.instance = fakePlatform;
+      final downloader = XueHuaNaviteBackgroundDownloader.instance;
 
-    await downloader.configure(const DownloaderConfig(maxConcurrentTasks: 4));
-    expect(fakePlatform.lastConfig?.maxConcurrentTasks, 4);
+      await downloader.configure(const DownloaderConfig(maxConcurrentTasks: 4));
+      expect(fakePlatform.lastConfig?.maxConcurrentTasks, 4);
 
-    final caps = await downloader.getCapabilities();
-    expect(caps.supportsPauseResume, isTrue);
+      final caps = await downloader.getCapabilities();
+      expect(caps.supportsPauseResume, isTrue);
 
-    expect(
-      () => downloader.enqueue(
-        const DownloadRequest(url: '   ', saveDirectory: '/tmp'),
-      ),
-      throwsArgumentError,
-    );
+      expect(
+        () => downloader.enqueue(
+          const DownloadRequest(url: '   ', saveDirectory: '/tmp'),
+        ),
+        throwsArgumentError,
+      );
 
-    final created = await downloader.enqueue(
-      const DownloadRequest(
-        url: 'https://example.com/archive.zip',
-        saveDirectory: '/tmp/downloads',
-        fileName: 'archive.zip',
-        taskId: 'dl_1',
-        priority: DownloadPriority.critical,
-      ),
-    );
-    expect(created.taskId, 'dl_1');
-    expect(created.status, DownloadStatus.queued);
+      final created = await downloader.enqueue(
+        const DownloadRequest(
+          url: 'https://example.com/archive.zip',
+          saveDirectory: '/tmp/downloads',
+          fileName: 'archive.zip',
+          taskId: 'dl_1',
+          priority: DownloadPriority.critical,
+        ),
+      );
+      expect(created.taskId, 'dl_1');
+      expect(created.status, DownloadStatus.queued);
 
-    final paused = await downloader.pause('dl_1');
-    expect(paused?.status, DownloadStatus.paused);
+      final paused = await downloader.pause('dl_1');
+      expect(paused?.status, DownloadStatus.paused);
 
-    final resumed = await downloader.resume('dl_1');
-    expect(resumed?.status, DownloadStatus.running);
+      final resumed = await downloader.resume('dl_1');
+      expect(resumed?.status, DownloadStatus.running);
 
-    final canceled = await downloader.cancel('dl_1');
-    expect(canceled?.status, DownloadStatus.canceled);
+      final canceled = await downloader.cancel('dl_1');
+      expect(canceled?.status, DownloadStatus.canceled);
 
-    final removed = await downloader.removeTask('dl_1', deleteFile: true);
-    expect(removed, isTrue);
-  });
+      final removed = await downloader.removeTask('dl_1', deleteFile: true);
+      expect(removed, isTrue);
+    },
+  );
 }

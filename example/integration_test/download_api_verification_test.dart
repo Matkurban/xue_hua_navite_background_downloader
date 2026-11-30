@@ -243,7 +243,11 @@ void main() {
       'nullPolls=$nullPolls pauseBytes=$bytesAtPause',
     );
     expect(lastSeen, isNotNull, reason: 'getTask became null after resume');
-    expect(finished, isNotNull, reason: 'download never reached a terminal state after resume');
+    expect(
+      finished,
+      isNotNull,
+      reason: 'download never reached a terminal state after resume',
+    );
     expect(finished!.status, DownloadStatus.completed);
     expect(finished.downloadedBytes, greaterThanOrEqualTo(bytesAtPause));
     expect(finished.downloadedBytes, 5242880);
@@ -409,18 +413,23 @@ void main() {
     }
   });
 
-
-  testWidgets('requestNotificationPermission returns a boolean', (tester) async {
+  testWidgets('requestNotificationPermission returns a boolean', (
+    tester,
+  ) async {
     final granted = await downloader.requestNotificationPermission();
     expect(granted, isA<bool>());
     // ignore: avoid_print
     print('NOTIFICATION_PERMISSION: granted=$granted');
   });
 
-  testWidgets('enqueueAll batches and watchGroup receives updates', (tester) async {
+  testWidgets('enqueueAll batches and watchGroup receives updates', (
+    tester,
+  ) async {
     final dir = await Directory.systemTemp.createTemp('xh_batch_');
     final groupUpdates = <DownloadTask>[];
-    final sub = downloader.watchGroup('verify_enqueue_all').listen(groupUpdates.add);
+    final sub = downloader
+        .watchGroup('verify_enqueue_all')
+        .listen(groupUpdates.add);
     try {
       final tasks = await downloader.enqueueAll([
         DownloadRequest(
@@ -534,7 +543,9 @@ void main() {
     final afterPause = await downloader.getTask(hold.taskId);
     expect(afterPause?.status, DownloadStatus.paused);
 
-    final outsider = await downloader.pauseAll(group: 'verify_pause_all_absent');
+    final outsider = await downloader.pauseAll(
+      group: 'verify_pause_all_absent',
+    );
     expect(outsider.any((t) => t.taskId == hold.taskId), isFalse);
 
     final resumed = await downloader.resumeAll(group: 'verify_pause_all');
@@ -556,7 +567,9 @@ void main() {
     await downloader.removeTask(hold.taskId, deleteFile: true);
   });
 
-  testWidgets('retry requeues a canceled download to completion', (tester) async {
+  testWidgets('retry requeues a canceled download to completion', (
+    tester,
+  ) async {
     final dir = await Directory.systemTemp.createTemp('xh_retry_');
     try {
       final task = await downloader.enqueue(
@@ -611,7 +624,11 @@ void main() {
         task.taskId,
         timeout: const Duration(seconds: 90),
       );
-      expect(done.status, DownloadStatus.completed, reason: done.error?.message);
+      expect(
+        done.status,
+        DownloadStatus.completed,
+        reason: done.error?.message,
+      );
       await downloader.removeTask(task.taskId, deleteFile: true);
     } finally {
       await dir.delete(recursive: true);
@@ -668,7 +685,11 @@ void main() {
         ),
       );
       final done = await _waitTerminal(downloader, task.taskId);
-      expect(done.status, DownloadStatus.completed, reason: done.error?.message);
+      expect(
+        done.status,
+        DownloadStatus.completed,
+        reason: done.error?.message,
+      );
       expect(done.savePath, isNot(existing.path));
       expect(File(done.savePath).existsSync(), isTrue);
       expect(await existing.length(), 16);
@@ -689,15 +710,17 @@ void main() {
           group: 'verify_post',
           method: DownloadHttpMethod.post,
           postBody: '{"plugin":"xue_hua","case":"integration"}',
-          headers: const <String, String>{
-            'Content-Type': 'application/json',
-          },
+          headers: const <String, String>{'Content-Type': 'application/json'},
           conflictResolution: DownloadConflictResolution.overwrite,
           notificationConfig: const DownloadNotificationConfig(enabled: false),
         ),
       );
       final done = await _waitTerminal(downloader, task.taskId);
-      expect(done.status, DownloadStatus.completed, reason: done.error?.message);
+      expect(
+        done.status,
+        DownloadStatus.completed,
+        reason: done.error?.message,
+      );
       final body = await File(done.savePath).readAsString();
       expect(body, contains('xue_hua'));
       expect(body, contains('integration'));

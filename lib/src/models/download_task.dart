@@ -377,7 +377,8 @@ class DownloadTask {
               .toList(growable: false)
         : const <DownloadChunk>[];
 
-    final parsedChunkCount = (map['chunkCount'] as num?)?.toInt() ??
+    final parsedChunkCount =
+        (map['chunkCount'] as num?)?.toInt() ??
         (parsedChunks.isNotEmpty ? parsedChunks.length : 1);
 
     return DownloadTask(
