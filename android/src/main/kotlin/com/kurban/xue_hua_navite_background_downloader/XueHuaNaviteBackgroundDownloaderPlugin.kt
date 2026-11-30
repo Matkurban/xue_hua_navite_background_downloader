@@ -48,6 +48,8 @@ import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.locks.ReentrantLock
+import kotlin.concurrent.withLock
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.roundToInt
@@ -773,7 +775,13 @@ class XueHuaNaviteBackgroundDownloaderPlugin :
         val reqExpectedFileSize = (args["expectedFileSize"] as? Number)?.toLong()?.takeIf { it > 0L }
 
         val now = System.currentTimeMillis()
-        activeWorkers.remove(taskId)?.cancel()
+        val previous = tasks[taskId]
+        activeWorkers.remove(taskId)?.cancel(deletePartial = true)
+        if (previous != null && previous.savePath != finalFile.absolutePath) {
+            runCatching { File("${previous.savePath}.part").delete() }
+            deleteSidecarFiles(previous.savePath)
+        }
+        runCatching { File("${finalFile.absolutePath}.part").delete() }
         deleteSidecarFiles(finalFile.absolutePath)
 
         val record = TaskRecord(
@@ -935,7 +943,7 @@ class XueHuaNaviteBackgroundDownloaderPlugin :
                 record.chunks.clear()
             }
         }
-        activeWorkers.remove(taskId)?.cancel()
+        activeWorkers.remove(taskId)?.cancel(deletePartial = deletePartialFile)
         if (deletePartialFile) {
             runCatching { File("${record.savePath}.part").delete() }
             deleteSidecarFiles(record.savePath)
@@ -995,7 +1003,7 @@ class XueHuaNaviteBackgroundDownloaderPlugin :
      * @return 若任务存在并被移除则返回 `true` / `true` if removed.
      */
     private fun removeTaskInternal(taskId: String, deleteFile: Boolean): Boolean {
-        activeWorkers.remove(taskId)?.cancel()
+        activeWorkers.remove(taskId)?.cancel(deletePartial = true)
         val removed = tasks.remove(taskId) ?: return false
         runCatching { File("${removed.savePath}.part").delete() }
         deleteSidecarFiles(removed.savePath)
@@ -1679,6 +1687,7 @@ class XueHuaNaviteBackgroundDownloaderPlugin :
                                 mp = mp,
                                 chunk = chunk,
                                 channel = channel,
+                                expectedTotalBytes = totalBytes,
                                 expectedETag = initialState.eTag,
                                 expectedLastModified = initialState.lastModified,
                                 validator = validator,
@@ -1790,13 +1799,24 @@ class XueHuaNaviteBackgroundDownloaderPlugin :
                 runCatching { channel.force(false) }
             } finally {
                 runCatching { raf.close() }
-                synchronized(metaWriteLock) {
-                    for (c in chunks) {
-                        if (c.status == "running") {
-                            c.status = if (control.isStopped()) "paused" else "pending"
+                if (control.shouldDeletePartialOnExit()) {
+                    runCatching { partFile.delete() }
+                    deleteSidecarFiles(record.savePath)
+                } else {
+                    synchronized(metaWriteLock) {
+                        for (c in chunks) {
+                            if (c.status == "running") {
+                                c.status = if (control.isStopped()) "paused" else "pending"
+                            }
+                        }
+                        val shouldPersistMeta = tasks[record.taskId] === record &&
+                            !remoteChanged.get() &&
+                            synchronized(record) { record.status != "canceled" } &&
+                            partFile.exists()
+                        if (shouldPersistMeta) {
+                            writeSidecarMetadata(record.savePath, currentState)
                         }
                     }
-                    writeSidecarMetadata(record.savePath, currentState)
                 }
             }
 
@@ -1888,6 +1908,7 @@ class XueHuaNaviteBackgroundDownloaderPlugin :
      * @param mp 生效的分片配置 / Effective [MultipartConfigRecord].
      * @param chunk 当前分片状态记录 / Target [ChunkRecord].
      * @param channel 目标 `.part` 文件的线程安全 [FileChannel] / Shared [FileChannel] for positional writes.
+     * @param expectedTotalBytes 期望的完整文件总字节数 / Expected total file size in bytes.
      * @param expectedETag 探测阶段记录的 `ETag` / Expected `ETag` from probe.
      * @param expectedLastModified 探测阶段记录的 `Last-Modified` / Expected `Last-Modified` from probe.
      * @param validator 发送 `If-Range` 使用的验证器 / Validator for `If-Range` header.
@@ -1902,6 +1923,7 @@ class XueHuaNaviteBackgroundDownloaderPlugin :
         mp: MultipartConfigRecord,
         chunk: ChunkRecord,
         channel: FileChannel,
+        expectedTotalBytes: Long,
         expectedETag: String?,
         expectedLastModified: String?,
         validator: String?,
@@ -1953,6 +1975,18 @@ class XueHuaNaviteBackgroundDownloaderPlugin :
                     // 服务端返回 200 而非 206，说明远端文件发生变更或不再支持 Range
                     return ChunkOutcome(completed = false, remoteChanged = true)
                 }
+                if (status == 416) {
+                    if (mp.validateRangeConsistency) {
+                        return ChunkOutcome(completed = false, remoteChanged = true)
+                    }
+                    return ChunkOutcome(
+                        completed = false,
+                        recoverable = false,
+                        errorCode = "http_error",
+                        errorMessage = "Chunk ${chunk.index} HTTP 416 Range Not Satisfiable",
+                        httpStatus = 416
+                    )
+                }
                 if (status != HttpURLConnection.HTTP_PARTIAL) {
                     retryRecoverable = status == 408 || status == 429 || status in 500..599
                     retryErrorCode = "http_error"
@@ -1960,6 +1994,23 @@ class XueHuaNaviteBackgroundDownloaderPlugin :
                     retryHttpStatus = status
                     shouldRetry = retryRecoverable
                 } else {
+                    val contentRange = conn.getHeaderField("Content-Range")
+                    val parsedRange = parseContentRange(contentRange)
+                    if (parsedRange == null ||
+                        parsedRange.first != rangeStart ||
+                        (parsedRange.third > 0L && expectedTotalBytes > 0L && parsedRange.third != expectedTotalBytes)
+                    ) {
+                        if (mp.validateRangeConsistency) {
+                            return ChunkOutcome(completed = false, remoteChanged = true)
+                        }
+                        return ChunkOutcome(
+                            completed = false,
+                            recoverable = false,
+                            errorCode = "range_not_supported",
+                            errorMessage = "Chunk ${chunk.index} Content-Range mismatch: $contentRange (expected start=$rangeStart, total=$expectedTotalBytes)",
+                            httpStatus = status
+                        )
+                    }
                     if (mp.validateRangeConsistency) {
                         val respETag = conn.getHeaderField("ETag")?.takeIf { it.isNotEmpty() }
                         val respLastMod = conn.getHeaderField("Last-Modified")?.takeIf { it.isNotEmpty() }
@@ -2090,6 +2141,15 @@ class XueHuaNaviteBackgroundDownloaderPlugin :
                     return AttemptOutcome(completed = false, recoverable = true)
                 }
                 holdsPermit = true
+            }
+
+            if (getSidecarMetaFile(record.savePath).exists()) {
+                runCatching { partFile.delete() }
+                deleteSidecarFiles(record.savePath)
+                synchronized(record) {
+                    record.eTag = null
+                    record.lastModified = null
+                }
             }
 
             val existingOffset = if (existingConnection == null && record.allowPause && partFile.exists()) {
@@ -2271,6 +2331,10 @@ class XueHuaNaviteBackgroundDownloaderPlugin :
             if (holdsPermit) {
                 connectionPool.release()
             }
+            if (control.shouldDeletePartialOnExit()) {
+                runCatching { partFile.delete() }
+                deleteSidecarFiles(record.savePath)
+            }
         }
     }
 
@@ -2379,31 +2443,37 @@ class XueHuaNaviteBackgroundDownloaderPlugin :
         control: WorkerControl
     ): HttpURLConnection {
         var currentUrl = urlString
+        var currentMethod = method
+        var currentBody = postBody
         var redirects = 0
         while (true) {
             val urlObj = URL(currentUrl)
             val conn = (urlObj.openConnection() as HttpURLConnection).apply {
-                requestMethod = method
+                requestMethod = currentMethod
                 connectTimeout = connectTimeoutMs
                 readTimeout = readTimeoutMs
                 instanceFollowRedirects = false
                 useCaches = false
                 setRequestProperty("User-Agent", userAgent)
-                setRequestProperty("Accept-Encoding", "identity")
                 for ((k, v) in headers) {
                     setRequestProperty(k, v)
                 }
                 for ((k, v) in extraHeaders) {
                     setRequestProperty(k, v)
                 }
-                if (method.equals("POST", ignoreCase = true) && !postBody.isNullOrEmpty()) {
+                // 强制在用户自定义请求头之后设置，避免 gzip/br 压缩破坏字节偏移
+                setRequestProperty("Accept-Encoding", "identity")
+                if (currentMethod.equals("POST", ignoreCase = true) && !currentBody.isNullOrEmpty()) {
                     doOutput = true
-                    val bodyBytes = postBody.toByteArray(Charsets.UTF_8)
+                    val bodyBytes = currentBody.toByteArray(Charsets.UTF_8)
                     outputStream.use { it.write(bodyBytes) }
                 }
             }
             control.registerConnection(conn)
             conn.connect()
+            if (control.isStopped()) {
+                return conn
+            }
             val code = conn.responseCode
             val isRedirect = code == 301 || code == 302 || code == 303 || code == 307 || code == 308
             if (!isRedirect) {
@@ -2415,6 +2485,13 @@ class XueHuaNaviteBackgroundDownloaderPlugin :
             }
             control.unregisterConnection(conn)
             runCatching { conn.disconnect() }
+            if (control.isStopped()) {
+                return conn
+            }
+            if (code == 303) {
+                currentMethod = "GET"
+                currentBody = null
+            }
             currentUrl = URI(currentUrl).resolve(location).toString()
             redirects++
         }
@@ -2482,6 +2559,32 @@ class XueHuaNaviteBackgroundDownloaderPlugin :
         val totalStr = contentRange.substring(slash + 1).trim()
         if (totalStr == "*") return -1L
         return totalStr.toLongOrNull() ?: -1L
+    }
+
+    /**
+     * 解析完整 `Content-Range` 响应头（格式 `bytes <start>-<end>/<total>`）。
+     *
+     * Parses a full `Content-Range` header (`bytes <start>-<end>/<total>`).
+     *
+     * @param contentRange `Content-Range` 响应头值 / `Content-Range` header value.
+     * @return `(start, end, total)` 三元组（`total` 为 `*` 时为 `-1L`），格式非法时返回 `null` / `(start, end, total)` triple, or `null` if invalid.
+     */
+    private fun parseContentRange(contentRange: String?): Triple<Long, Long, Long>? {
+        if (contentRange.isNullOrBlank()) return null
+        val trimmed = contentRange.trim()
+        if (!trimmed.startsWith("bytes ", ignoreCase = true)) return null
+        val rest = trimmed.substring(6).trim()
+        val slash = rest.indexOf('/')
+        if (slash <= 0 || slash + 1 >= rest.length) return null
+        val rangePart = rest.substring(0, slash).trim()
+        val totalPart = rest.substring(slash + 1).trim()
+        val dash = rangePart.indexOf('-')
+        if (dash <= 0 || dash + 1 >= rangePart.length) return null
+        val start = rangePart.substring(0, dash).trim().toLongOrNull() ?: return null
+        val end = rangePart.substring(dash + 1).trim().toLongOrNull() ?: return null
+        if (start < 0L || end < start) return null
+        val total = if (totalPart == "*") -1L else (totalPart.toLongOrNull() ?: return null)
+        return Triple(start, end, total)
     }
 
     /**
@@ -2867,20 +2970,34 @@ class XueHuaNaviteBackgroundDownloaderPlugin :
             deleteSidecarFiles(record.savePath)
             return
         }
-        val sidecar = readSidecarMetadata(record.savePath)
-        if (sidecar != null && sidecar.isValidFor(record.url)) {
-            val sumBytes = sidecar.chunks.sumOf { it.downloadedBytes }
-            record.isMultipart = true
-            record.chunkCount = sidecar.chunks.size
-            record.totalBytes = sidecar.totalBytes
-            record.downloadedBytes = sumBytes
-            record.chunks.clear()
-            record.chunks.addAll(sidecar.chunks.map {
-                if (it.status == "running") it.copy(status = "paused") else it.copy()
-            })
-            if (sidecar.totalBytes > 0L) {
-                record.progress = (sumBytes.toDouble() / sidecar.totalBytes.toDouble()).coerceIn(0.0, 1.0)
+        val metaFile = getSidecarMetaFile(record.savePath)
+        if (metaFile.exists()) {
+            val sidecar = readSidecarMetadata(record.savePath)
+            if (sidecar != null && sidecar.isValidFor(record.url)) {
+                val sumBytes = sidecar.chunks.sumOf { it.downloadedBytes }
+                record.isMultipart = true
+                record.chunkCount = sidecar.chunks.size
+                record.totalBytes = sidecar.totalBytes
+                record.downloadedBytes = sumBytes
+                record.chunks.clear()
+                record.chunks.addAll(sidecar.chunks.map {
+                    if (it.status == "running") it.copy(status = "paused") else it.copy()
+                })
+                if (sidecar.totalBytes > 0L) {
+                    record.progress = (sumBytes.toDouble() / sidecar.totalBytes.toDouble()).coerceIn(0.0, 1.0)
+                }
+                return
             }
+            // Sidecar 损坏或 URL 失配：严禁回退读取预分配 .part 物理大小，直接清理
+            runCatching { partFile.delete() }
+            deleteSidecarFiles(record.savePath)
+            record.downloadedBytes = 0L
+            record.progress = 0.0
+            record.eTag = null
+            record.lastModified = null
+            record.isMultipart = false
+            record.chunkCount = 1
+            record.chunks.clear()
             return
         }
         record.downloadedBytes = partFile.length()
@@ -3160,7 +3277,8 @@ class XueHuaNaviteBackgroundDownloaderPlugin :
      * Interruptible global HTTP connection permit pool enforcing `maxTotalConnections`.
      */
     private class ConnectionPermitPool(initialMax: Int) {
-        private val lock = Object()
+        private val lock = ReentrantLock()
+        private val available = lock.newCondition()
         private var maxPermits: Int = initialMax.coerceIn(1, 64)
         private var inUse: Int = 0
 
@@ -3172,9 +3290,9 @@ class XueHuaNaviteBackgroundDownloaderPlugin :
          * @param newMax 新的连接上限（`1`–`64`） / New permit limit (`1`–`64`).
          */
         fun updateMaxPermits(newMax: Int) {
-            synchronized(lock) {
+            lock.withLock {
                 maxPermits = newMax.coerceIn(1, 64)
-                lock.notifyAll()
+                available.signalAll()
             }
         }
 
@@ -3193,13 +3311,13 @@ class XueHuaNaviteBackgroundDownloaderPlugin :
             detachedProvider: () -> Boolean,
             abortFlag: AtomicBoolean? = null
         ): Boolean {
-            synchronized(lock) {
+            lock.withLock {
                 while (inUse >= maxPermits) {
                     if (control.isStopped() || detachedProvider() || abortFlag?.get() == true) {
                         return false
                     }
                     try {
-                        lock.wait(50L)
+                        available.await(50L, TimeUnit.MILLISECONDS)
                     } catch (_: InterruptedException) {
                         return false
                     }
@@ -3218,11 +3336,11 @@ class XueHuaNaviteBackgroundDownloaderPlugin :
          * Releases one HTTP connection permit and notifies waiting threads.
          */
         fun release() {
-            synchronized(lock) {
+            lock.withLock {
                 if (inUse > 0) {
                     inUse--
                 }
-                lock.notifyAll()
+                available.signalAll()
             }
         }
     }
@@ -3301,6 +3419,7 @@ class XueHuaNaviteBackgroundDownloaderPlugin :
         private val onPause: (() -> Unit)? = null
     ) {
         private val stopped = AtomicBoolean(false)
+        private val deletePartialOnExit = AtomicBoolean(false)
         private val exitLatch = CountDownLatch(1)
         @Volatile
         var future: Future<*>? = null
@@ -3387,8 +3506,13 @@ class XueHuaNaviteBackgroundDownloaderPlugin :
          * 触发任务取消：设置停止标志、断开所有连接并中断主线程与分片线程。
          *
          * Triggers cancel by setting stopped state, disconnecting all connections, and interrupting workers.
+         *
+         * @param deletePartial 工作线程退出关闭文件通道后是否补删 `.part` 与 `.part.meta` / Whether to delete partial files after worker exit.
          */
-        fun cancel() {
+        fun cancel(deletePartial: Boolean = false) {
+            if (deletePartial) {
+                deletePartialOnExit.set(true)
+            }
             stopped.set(true)
             disconnectActiveConnections()
             for (f in subFutures) {
@@ -3396,6 +3520,15 @@ class XueHuaNaviteBackgroundDownloaderPlugin :
             }
             future?.cancel(true)
         }
+
+        /**
+         * 返回工作线程退出时是否需要补删 `.part` 与 `.part.meta` 文件。
+         *
+         * Returns whether partial and sidecar files should be deleted once the worker exits.
+         *
+         * @return 需要清理临时文件时返回 `true` / `true` if partial files should be cleaned on exit.
+         */
+        fun shouldDeletePartialOnExit(): Boolean = deletePartialOnExit.get()
 
         /**
          * 标记任务主工作线程及其所有分片线程已完全退出。

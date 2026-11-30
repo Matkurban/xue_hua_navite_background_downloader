@@ -355,9 +355,69 @@ std::vector<ChunkRecord> PlanChunks(int64_t total_bytes,
 }
 
 /**
+ * @brief 将 ASCII 字符串转为小写 / Converts an ASCII string to lowercase.
+ * @param s 输入字符串 / Input string.
+ * @return 小写字符串 / Lowercased string.
+ */
+std::string AsciiLower(std::string s) {
+  std::transform(s.begin(), s.end(), s.begin(), [](unsigned char ch) {
+    return static_cast<char>(std::tolower(ch));
+  });
+  return s;
+}
+
+/**
+ * @brief 解析 HTTP Content-Range 响应头（bytes start-end/total） / Parses HTTP Content-Range header (`bytes start-end/total`).
+ * @param header Content-Range 响应头值 / Raw Content-Range header value.
+ * @param out_start 输出起始字节偏移 / Output start byte offset.
+ * @param out_end 输出结束字节偏移 / Output end byte offset.
+ * @param out_total 输出总字节数（未知为 -1） / Output total bytes (-1 if `*`).
+ * @return 解析成功返回 true / True if parsed successfully.
+ */
+bool ParseContentRange(const std::string& header,
+                       int64_t* out_start,
+                       int64_t* out_end,
+                       int64_t* out_total) {
+  std::string lower = AsciiLower(header);
+  auto bpos = lower.find("bytes");
+  if (bpos == std::string::npos) return false;
+  size_t pos = bpos + 5;
+  while (pos < lower.size() && std::isspace(static_cast<unsigned char>(lower[pos]))) {
+    ++pos;
+  }
+  auto dash = lower.find('-', pos);
+  auto slash = lower.find('/', dash == std::string::npos ? pos : dash + 1);
+  if (dash == std::string::npos || slash == std::string::npos) return false;
+  try {
+    int64_t start = std::stoll(lower.substr(pos, dash - pos));
+    int64_t end = std::stoll(lower.substr(dash + 1, slash - dash - 1));
+    std::string tail = lower.substr(slash + 1);
+    while (!tail.empty() && std::isspace(static_cast<unsigned char>(tail.front()))) {
+      tail.erase(tail.begin());
+    }
+    while (!tail.empty() && std::isspace(static_cast<unsigned char>(tail.back()))) {
+      tail.pop_back();
+    }
+    int64_t total = (tail == "*" || tail.empty()) ? -1 : std::stoll(tail);
+    if (out_start) *out_start = start;
+    if (out_end) *out_end = end;
+    if (out_total) *out_total = total;
+    return start >= 0 && end >= start;
+  } catch (...) {
+    return false;
+  }
+}
+
+/**
  * @brief 从 Content-Range 响应头解析文件总字节数 / Parses total bytes from HTTP Content-Range header.
+ * @param header Content-Range 响应头值 / Raw Content-Range header value.
+ * @return 文件总字节数，无法解析返回 -1 / Total bytes or -1.
  */
 int64_t ParseTotalFromContentRange(const std::string& header) {
+  int64_t total = -1;
+  if (ParseContentRange(header, nullptr, nullptr, &total) && total > 0) {
+    return total;
+  }
   auto slash = header.find_last_of('/');
   if (slash == std::string::npos || slash + 1 >= header.size()) return -1;
   std::string tail = header.substr(slash + 1);
@@ -828,7 +888,11 @@ void XueHuaNaviteBackgroundDownloaderPlugin::WorkerControl::
   }
 }
 
-void XueHuaNaviteBackgroundDownloaderPlugin::WorkerControl::Cancel() {
+void XueHuaNaviteBackgroundDownloaderPlugin::WorkerControl::Cancel(
+    bool delete_partial) {
+  if (delete_partial) {
+    delete_partial_on_exit.store(true);
+  }
   stopped.store(true);
   DisconnectAllRequests();
 }
@@ -1275,6 +1339,7 @@ void XueHuaNaviteBackgroundDownloaderPlugin::SyncDownloadedBytesFromDiskLocked(
     TaskRecord* rec) {
   if (!rec) return;
   fs::path part_path = fs::u8path(rec->save_path + ".part");
+  fs::path meta_path = fs::u8path(rec->save_path + ".part.meta");
   std::error_code ec;
   if (!fs::exists(part_path, ec)) {
     rec->downloaded_bytes = 0;
@@ -1287,24 +1352,37 @@ void XueHuaNaviteBackgroundDownloaderPlugin::SyncDownloadedBytesFromDiskLocked(
     DeleteSidecarFiles(rec->save_path);
     return;
   }
-  SidecarMetadata sidecar;
-  if (ReadSidecarMetadata(rec->save_path, &sidecar) &&
-      sidecar.IsValidFor(rec->url)) {
-    int64_t sum = 0;
-    for (auto& c : sidecar.chunks) {
-      if (c.status == "running") c.status = "paused";
-      sum += c.downloaded_bytes;
+  if (fs::exists(meta_path, ec)) {
+    SidecarMetadata sidecar;
+    if (ReadSidecarMetadata(rec->save_path, &sidecar) &&
+        sidecar.IsValidFor(rec->url)) {
+      int64_t sum = 0;
+      for (auto& c : sidecar.chunks) {
+        if (c.status == "running") c.status = "paused";
+        sum += c.downloaded_bytes;
+      }
+      rec->is_multipart = true;
+      rec->chunk_count = static_cast<int>(sidecar.chunks.size());
+      rec->total_bytes = sidecar.total_bytes;
+      rec->downloaded_bytes = sum;
+      rec->chunks = sidecar.chunks;
+      if (sidecar.total_bytes > 0) {
+        rec->progress = std::clamp(static_cast<double>(sum) /
+                                       static_cast<double>(sidecar.total_bytes),
+                                   0.0, 1.0);
+      }
+      return;
     }
-    rec->is_multipart = true;
-    rec->chunk_count = static_cast<int>(sidecar.chunks.size());
-    rec->total_bytes = sidecar.total_bytes;
-    rec->downloaded_bytes = sum;
-    rec->chunks = sidecar.chunks;
-    if (sidecar.total_bytes > 0) {
-      rec->progress = std::clamp(static_cast<double>(sum) /
-                                     static_cast<double>(sidecar.total_bytes),
-                                 0.0, 1.0);
-    }
+    // 损坏或失配的 .part.meta 严禁回退读取预分配 .part 大小，必须清理并归零
+    fs::remove(part_path, ec);
+    DeleteSidecarFiles(rec->save_path);
+    rec->downloaded_bytes = 0;
+    rec->progress = 0.0;
+    rec->etag.clear();
+    rec->last_modified.clear();
+    rec->is_multipart = false;
+    rec->chunk_count = 1;
+    rec->chunks.clear();
     return;
   }
   rec->downloaded_bytes = static_cast<int64_t>(fs::file_size(part_path, ec));
@@ -1325,16 +1403,23 @@ TaskRecord XueHuaNaviteBackgroundDownloaderPlugin::CreateOrResetTaskLocked(
 
   auto active_it = active_stop_flags_.find(task_id);
   if (active_it != active_stop_flags_.end()) {
+    active_it->second->delete_partial_on_exit.store(true);
     active_it->second->stopped.store(true);
     if (controls_to_cancel) {
       controls_to_cancel->push_back(active_it->second);
     }
   }
 
+  std::error_code ec;
+  auto prev_it = tasks_.find(task_id);
+  if (prev_it != tasks_.end() && !prev_it->second.save_path.empty()) {
+    fs::remove(fs::u8path(prev_it->second.save_path + ".part"), ec);
+    DeleteSidecarFiles(prev_it->second.save_path);
+  }
+
   std::string raw_dir = GetStringArg(args, "saveDirectory");
   if (raw_dir.empty()) raw_dir = GetDefaultDownloadDirectory();
   fs::path dir_path = fs::u8path(raw_dir);
-  std::error_code ec;
   fs::create_directories(dir_path, ec);
 
   std::string file_name = GetStringArg(args, "fileName");
@@ -1346,6 +1431,7 @@ TaskRecord XueHuaNaviteBackgroundDownloaderPlugin::CreateOrResetTaskLocked(
 
   std::string conflict = GetStringArg(args, "conflictResolution", "overwrite");
   fs::path final_path = ResolveDestinationPath(dir_path, file_name, conflict);
+  fs::remove(fs::u8path(final_path.u8string() + ".part"), ec);
   DeleteSidecarFiles(final_path.u8string());
 
   TaskRecord rec;
@@ -1488,6 +1574,9 @@ TaskRecord* XueHuaNaviteBackgroundDownloaderPlugin::CancelLocked(
 
   auto stop_it = active_stop_flags_.find(task_id);
   if (stop_it != active_stop_flags_.end()) {
+    if (delete_partial) {
+      stop_it->second->delete_partial_on_exit.store(true);
+    }
     stop_it->second->stopped.store(true);
     if (controls_to_cancel) {
       controls_to_cancel->push_back(stop_it->second);
@@ -1563,6 +1652,7 @@ bool XueHuaNaviteBackgroundDownloaderPlugin::RemoveTaskLocked(
     std::vector<std::shared_ptr<WorkerControl>>* controls_to_cancel) {
   auto stop_it = active_stop_flags_.find(task_id);
   if (stop_it != active_stop_flags_.end()) {
+    stop_it->second->delete_partial_on_exit.store(true);
     stop_it->second->stopped.store(true);
     if (controls_to_cancel) {
       controls_to_cancel->push_back(stop_it->second);
@@ -1782,9 +1872,6 @@ void XueHuaNaviteBackgroundDownloaderPlugin::RunDownloadWorker(
                        sizeof(max_r));
     }
 
-    WinHttpAddRequestHeaders(
-        hReq, L"Accept-Encoding: identity", static_cast<DWORD>(-1L),
-        WINHTTP_ADDREQ_FLAG_ADD | WINHTTP_ADDREQ_FLAG_REPLACE);
     for (const auto& kv : snapshot.headers) {
       std::wstring line = Utf8ToWide(kv.first + ": " + kv.second);
       WinHttpAddRequestHeaders(
@@ -1797,6 +1884,10 @@ void XueHuaNaviteBackgroundDownloaderPlugin::RunDownloadWorker(
           hReq, line.c_str(), static_cast<DWORD>(-1L),
           WINHTTP_ADDREQ_FLAG_ADD | WINHTTP_ADDREQ_FLAG_REPLACE);
     }
+    // 在用户头之后强制设置 Accept-Encoding: identity，避免服务端压缩破坏字节范围偏移
+    WinHttpAddRequestHeaders(
+        hReq, L"Accept-Encoding: identity", static_cast<DWORD>(-1L),
+        WINHTTP_ADDREQ_FLAG_ADD | WINHTTP_ADDREQ_FLAG_REPLACE);
     if (!control->AttachRequest(hReq)) {
       WinHttpCloseHandle(hReq);
       return nullptr;
@@ -1837,38 +1928,53 @@ void XueHuaNaviteBackgroundDownloaderPlugin::RunDownloadWorker(
     }
   }
 
-  // 单流执行器（支持直接复用 200 OK 探测句柄）/ Single-stream executor with optional 200 OK reuse
+  // 单流执行器（支持直接复用 200 OK 探测句柄、清理残留 .part.meta 与 416 自动重置）/ Single-stream executor
   auto run_single_stream = [&](HINTERNET reused_req,
                                bool holds_permit) -> bool {
-    bool permit = holds_permit;
-    HINTERNET hReq = reused_req;
-    int64_t existing_offset = 0;
-    if (!hReq) {
-      if (!connection_pool_.Acquire(control, shutting_down_)) return false;
-      permit = true;
-      if (snapshot.allow_pause && fs::exists(part_path, ec)) {
-        existing_offset = static_cast<int64_t>(fs::file_size(part_path, ec));
+    for (int single_try = 0; single_try < 2; ++single_try) {
+      bool permit = (single_try == 0) ? holds_permit : false;
+      HINTERNET hReq = (single_try == 0) ? reused_req : nullptr;
+      int64_t existing_offset = 0;
+      if (!hReq) {
+        if (!connection_pool_.Acquire(control, shutting_down_)) return false;
+        permit = true;
+        fs::path meta_path = fs::u8path(snapshot.save_path + ".part.meta");
+        if (fs::exists(meta_path, ec)) {
+          // 存在 .part.meta 说明 .part 为分片预分配稀疏文件，单流必须删除后从 0 开始
+          fs::remove(part_path, ec);
+          DeleteSidecarFiles(snapshot.save_path);
+        } else if (snapshot.allow_pause && fs::exists(part_path, ec)) {
+          existing_offset = static_cast<int64_t>(fs::file_size(part_path, ec));
+        }
+        std::map<std::string, std::string> extra;
+        if (existing_offset > 0) {
+          extra["Range"] = "bytes=" + std::to_string(existing_offset) + "-";
+          if (!snapshot.etag.empty()) extra["If-Range"] = snapshot.etag;
+        }
+        hReq = open_request(hSession, hConnect, snapshot.method, extra,
+                            snapshot.post_body);
+      } else {
+        DeleteSidecarFiles(snapshot.save_path);
       }
-      std::map<std::string, std::string> extra;
-      if (existing_offset > 0) {
-        extra["Range"] = "bytes=" + std::to_string(existing_offset) + "-";
-        if (!snapshot.etag.empty()) extra["If-Range"] = snapshot.etag;
+      if (!hReq) {
+        if (permit) connection_pool_.Release();
+        return false;
       }
-      hReq = open_request(hSession, hConnect, snapshot.method, extra,
-                          snapshot.post_body);
-    }
-    if (!hReq) {
-      if (permit) connection_pool_.Release();
-      return false;
-    }
 
-    DWORD status = 0;
-    DWORD sz = sizeof(status);
-    WinHttpQueryHeaders(
-        hReq, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
-        WINHTTP_HEADER_NAME_BY_INDEX, &status, &sz, WINHTTP_NO_HEADER_INDEX);
-    int status_code = static_cast<int>(status);
-    bool ok = false;
+      DWORD status = 0;
+      DWORD sz = sizeof(status);
+      WinHttpQueryHeaders(
+          hReq, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+          WINHTTP_HEADER_NAME_BY_INDEX, &status, &sz, WINHTTP_NO_HEADER_INDEX);
+      int status_code = static_cast<int>(status);
+      if (status_code == 416 && existing_offset > 0 && single_try == 0) {
+        control->DetachAndCloseRequest(hReq);
+        if (permit) connection_pool_.Release();
+        fs::remove(part_path, ec);
+        DeleteSidecarFiles(snapshot.save_path);
+        continue;
+      }
+      bool ok = false;
 
     if (status_code >= 200 && status_code < 300) {
       bool is_partial = (status_code == 206 && existing_offset > 0);
@@ -1978,9 +2084,11 @@ void XueHuaNaviteBackgroundDownloaderPlugin::RunDownloadWorker(
            (status_code >= 500 && status_code <= 599));
     }
 
-    control->DetachAndCloseRequest(hReq);
-    if (permit) connection_pool_.Release();
-    return ok;
+      control->DetachAndCloseRequest(hReq);
+      if (permit) connection_pool_.Release();
+      return ok;
+    }
+    return false;
   };
 
   // 多线程分片执行器 / Parallel multipart executor
@@ -2100,9 +2208,15 @@ void XueHuaNaviteBackgroundDownloaderPlugin::RunDownloadWorker(
               FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING,
               FILE_ATTRIBUTE_NORMAL, nullptr);
 
+          int64_t local_chunk_dl = 0;
+          {
+            std::lock_guard<std::mutex> lk(mp_mutex);
+            local_chunk_dl = chunk.downloaded_bytes;
+          }
+
           while (hChunkFile != INVALID_HANDLE_VALUE && !control->stopped.load() &&
                  !shutting_down_.load() && !abort_mp.load()) {
-            if (chunk.downloaded_bytes >= chunk_total) {
+            if (local_chunk_dl >= chunk_total) {
               chunk_done = true;
               break;
             }
@@ -2110,7 +2224,7 @@ void XueHuaNaviteBackgroundDownloaderPlugin::RunDownloadWorker(
               break;
             }
 
-            const int64_t range_start = chunk.start_byte + chunk.downloaded_bytes;
+            const int64_t range_start = chunk.start_byte + local_chunk_dl;
             std::map<std::string, std::string> extra;
             extra["Range"] = "bytes=" + std::to_string(range_start) + "-" +
                              std::to_string(chunk.end_byte);
@@ -2135,7 +2249,8 @@ void XueHuaNaviteBackgroundDownloaderPlugin::RunDownloadWorker(
                   WINHTTP_HEADER_NAME_BY_INDEX, &st, &sz,
                   WINHTTP_NO_HEADER_INDEX);
               int code = static_cast<int>(st);
-              if (code == 200) {
+              if (code == 200 ||
+                  (code == 416 && effective_mp.validate_range_consistency)) {
                 remote_changed.store(true);
                 abort_mp.store(true);
                 control->DisconnectAllRequests();
@@ -2147,7 +2262,16 @@ void XueHuaNaviteBackgroundDownloaderPlugin::RunDownloadWorker(
                 retry_chunk = c_rec;
               } else {
                 bool validator_ok = true;
-                if (effective_mp.validate_range_consistency) {
+                std::string cr = QueryWinHttpHeader(hReq, L"Content-Range");
+                int64_t cr_start = -1;
+                int64_t cr_end = -1;
+                int64_t cr_total = -1;
+                if (!ParseContentRange(cr, &cr_start, &cr_end, &cr_total) ||
+                    cr_start != range_start ||
+                    (cr_total > 0 && cr_total != state.total_bytes)) {
+                  validator_ok = false;
+                }
+                if (validator_ok && effective_mp.validate_range_consistency) {
                   std::string got_etag = QueryWinHttpHeader(hReq, L"ETag");
                   std::string got_lm = QueryWinHttpHeader(hReq, L"Last-Modified");
                   if (!state.etag.empty() && !got_etag.empty() &&
@@ -2169,7 +2293,7 @@ void XueHuaNaviteBackgroundDownloaderPlugin::RunDownloadWorker(
                   std::vector<char> buf(buf_size);
                   while (!control->stopped.load() && !shutting_down_.load() &&
                          !abort_mp.load()) {
-                    int64_t rem = chunk_total - chunk.downloaded_bytes;
+                    int64_t rem = chunk_total - local_chunk_dl;
                     if (rem <= 0) break;
                     DWORD avail = 0;
                     if (!WinHttpQueryDataAvailable(hReq, &avail) || avail == 0) {
@@ -2193,7 +2317,7 @@ void XueHuaNaviteBackgroundDownloaderPlugin::RunDownloadWorker(
                       retry_chunk = false;
                       break;
                     }
-                    chunk.downloaded_bytes += rd;
+                    local_chunk_dl += rd;
                     int64_t tot_now = total_downloaded.fetch_add(rd) + rd;
                     global_bandwidth_limiter_.Consume(rd, control, shutting_down_,
                                                       &abort_mp);
@@ -2205,8 +2329,11 @@ void XueHuaNaviteBackgroundDownloaderPlugin::RunDownloadWorker(
                     int64_t now = NowMs();
                     bool do_emit = false;
                     bool do_meta = false;
+                    std::vector<ChunkRecord> snap_chunks;
+                    double speed_snap = 0.0;
                     {
                       std::lock_guard<std::mutex> lk(mp_mutex);
+                      chunk.downloaded_bytes = local_chunk_dl;
                       int64_t elapsed = now - last_emit_ms;
                       if (elapsed >= progress_update_interval_ms) {
                         int64_t delta = tot_now - last_emit_bytes;
@@ -2218,27 +2345,27 @@ void XueHuaNaviteBackgroundDownloaderPlugin::RunDownloadWorker(
                             smoothed_speed <= 0.0
                                 ? inst
                                 : (smoothed_speed * 0.65 + inst * 0.35);
+                        speed_snap = smoothed_speed;
                         last_emit_ms = now;
                         last_emit_bytes = tot_now;
+                        snap_chunks = state.chunks;
                         do_emit = true;
                       }
-                      if (now - last_meta_ms >= 1000 ||
-                          tot_now - last_meta_bytes >= 512 * 1024) {
+                      if (!control->delete_partial_on_exit.load() &&
+                          (now - last_meta_ms >= 1000 ||
+                           tot_now - last_meta_bytes >= 512 * 1024)) {
                         last_meta_ms = now;
                         last_meta_bytes = tot_now;
                         do_meta = true;
                       }
                     }
-                    if (do_meta) {
+                    if (do_meta && !control->delete_partial_on_exit.load()) {
                       std::lock_guard<std::mutex> lk(mp_mutex);
-                      WriteSidecarMetadata(snapshot.save_path, state);
+                      if (!control->delete_partial_on_exit.load()) {
+                        WriteSidecarMetadata(snapshot.save_path, state);
+                      }
                     }
                     if (do_emit) {
-                      std::vector<ChunkRecord> snap_chunks;
-                      {
-                        std::lock_guard<std::mutex> lk(mp_mutex);
-                        snap_chunks = state.chunks;
-                      }
                       std::lock_guard<std::mutex> lock(state_mutex_);
                       auto it = tasks_.find(task_id);
                       if (it != tasks_.end() && it->second.status == "running") {
@@ -2250,12 +2377,12 @@ void XueHuaNaviteBackgroundDownloaderPlugin::RunDownloadWorker(
                                           static_cast<double>(state.total_bytes),
                                       0.0, 1.0)
                                 : -1.0;
-                        it->second.bytes_per_second = smoothed_speed;
+                        it->second.bytes_per_second = speed_snap;
                         it->second.estimated_remaining_ms =
-                            (state.total_bytes > tot_now && smoothed_speed > 1.0)
+                            (state.total_bytes > tot_now && speed_snap > 1.0)
                                 ? static_cast<int64_t>(
                                       (state.total_bytes - tot_now) * 1000.0 /
-                                      smoothed_speed)
+                                      speed_snap)
                                 : -1;
                         it->second.active_chunk_count = active_chunks.load();
                         it->second.chunks = snap_chunks;
@@ -2264,7 +2391,7 @@ void XueHuaNaviteBackgroundDownloaderPlugin::RunDownloadWorker(
                       }
                     }
                   }
-                  if (chunk.downloaded_bytes >= chunk_total) {
+                  if (local_chunk_dl >= chunk_total) {
                     chunk_done = true;
                   } else if (!control->stopped.load() && !shutting_down_.load() &&
                              !abort_mp.load() && c_err != "disk_error") {
@@ -2286,7 +2413,10 @@ void XueHuaNaviteBackgroundDownloaderPlugin::RunDownloadWorker(
             }
             if (retry_chunk && chunk_attempt < effective_mp.chunk_max_retries) {
               ++chunk_attempt;
-              chunk.retry_count = chunk_attempt;
+              {
+                std::lock_guard<std::mutex> lk(mp_mutex);
+                chunk.retry_count = chunk_attempt;
+              }
               int64_t delay_ms = (std::min)(
                   effective_mp.retry_max_delay_ms,
                   effective_mp.retry_base_delay_ms *
@@ -2313,6 +2443,7 @@ void XueHuaNaviteBackgroundDownloaderPlugin::RunDownloadWorker(
           active_chunks.fetch_sub(1);
           {
             std::lock_guard<std::mutex> lk(mp_mutex);
+            chunk.downloaded_bytes = local_chunk_dl;
             if (chunk_done) {
               chunk.status = "completed";
             } else if (control->stopped.load() || shutting_down_.load()) {
@@ -2320,7 +2451,10 @@ void XueHuaNaviteBackgroundDownloaderPlugin::RunDownloadWorker(
             } else {
               chunk.status = "failed";
             }
-            WriteSidecarMetadata(snapshot.save_path, state);
+            if (!control->delete_partial_on_exit.load() &&
+                !remote_changed.load()) {
+              WriteSidecarMetadata(snapshot.save_path, state);
+            }
           }
         }
       });
@@ -2332,12 +2466,31 @@ void XueHuaNaviteBackgroundDownloaderPlugin::RunDownloadWorker(
     }
 
     if (control->stopped.load() || shutting_down_.load()) {
-      WriteSidecarMetadata(snapshot.save_path, state);
+      if (control->delete_partial_on_exit.load()) {
+        fs::remove(part_path, ec);
+        DeleteSidecarFiles(snapshot.save_path);
+      } else {
+        WriteSidecarMetadata(snapshot.save_path, state);
+      }
       return false;
     }
     if (remote_changed.load()) {
       fs::remove(part_path, ec);
       DeleteSidecarFiles(snapshot.save_path);
+      {
+        std::lock_guard<std::mutex> lock(state_mutex_);
+        auto it = tasks_.find(task_id);
+        if (it != tasks_.end()) {
+          it->second.is_multipart = false;
+          it->second.chunk_count = 1;
+          it->second.active_chunk_count = 0;
+          it->second.chunks.clear();
+          it->second.etag.clear();
+          it->second.last_modified.clear();
+          it->second.downloaded_bytes = 0;
+          it->second.progress = 0.0;
+        }
+      }
       if (allow_reset) {
         return run_single_stream(nullptr, false);
       }
@@ -2360,147 +2513,179 @@ void XueHuaNaviteBackgroundDownloaderPlugin::RunDownloadWorker(
     const bool can_multipart =
         effective_mp.enabled && effective_mp.threads_per_task > 1 &&
         (snapshot.method == "GET" || snapshot.method == "get");
+    const int64_t task_retry_base =
+        snapshot.has_retry_base_delay_ms ? snapshot.retry_base_delay_ms
+                                         : effective_mp.retry_base_delay_ms;
 
-    if (!can_multipart) {
-      completed_ok = run_single_stream(nullptr, false);
-    } else {
-      SidecarMetadata resumed;
-      if (snapshot.allow_pause && fs::exists(part_path, ec) &&
-          ReadSidecarMetadata(snapshot.save_path, &resumed) &&
-          resumed.IsValidFor(snapshot.url)) {
-        completed_ok = run_multipart_state(std::move(resumed), true);
+    for (int attempt = 0; attempt <= snapshot.max_retries &&
+                          !control->stopped.load() && !shutting_down_.load();
+         ++attempt) {
+      err_code = "network_error";
+      err_msg = "WinHTTP transfer failed";
+      err_http_status = 0;
+      err_recoverable = true;
+      completed_ok = false;
+
+      if (!can_multipart) {
+        completed_ok = run_single_stream(nullptr, false);
       } else {
-        // 执行探测 / Probe remote server
-        bool use_mp = false;
-        int64_t probed_total = -1;
-        std::string probed_etag;
-        std::string probed_lm;
-        bool probe_failed_hard = false;
-        HINTERNET reusable_200 = nullptr;
-        bool reusable_holds_permit = false;
+        SidecarMetadata resumed;
+        if (snapshot.allow_pause && fs::exists(part_path, ec) &&
+            ReadSidecarMetadata(snapshot.save_path, &resumed) &&
+            resumed.IsValidFor(snapshot.url)) {
+          completed_ok = run_multipart_state(std::move(resumed), true);
+        } else {
+          // 执行探测 / Probe remote server
+          bool use_mp = false;
+          int64_t probed_total = -1;
+          std::string probed_etag;
+          std::string probed_lm;
+          bool probe_failed_hard = false;
+          HINTERNET reusable_200 = nullptr;
+          bool reusable_holds_permit = false;
 
-        if (effective_mp.probe_strategy == "headFirst" ||
-            effective_mp.probe_strategy == "headOnly") {
-          if (connection_pool_.Acquire(control, shutting_down_)) {
-            HINTERNET hHead = open_request(hSession, hConnect, "HEAD", {}, "");
-            if (hHead) {
-              DWORD st = 0;
-              DWORD sz = sizeof(st);
-              WinHttpQueryHeaders(
-                  hHead, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
-                  WINHTTP_HEADER_NAME_BY_INDEX, &st, &sz,
-                  WINHTTP_NO_HEADER_INDEX);
-              int code = static_cast<int>(st);
-              if (code >= 200 && code < 300) {
-                std::string ar = QueryWinHttpHeader(hHead, L"Accept-Ranges");
-                wchar_t cl_buf[64] = {0};
-                DWORD cl_len = sizeof(cl_buf);
-                int64_t cl = -1;
-                if (WinHttpQueryHeaders(hHead, WINHTTP_QUERY_CONTENT_LENGTH,
-                                        WINHTTP_HEADER_NAME_BY_INDEX, cl_buf,
-                                        &cl_len, WINHTTP_NO_HEADER_INDEX)) {
-                  cl = _wtoi64(cl_buf);
+          if (effective_mp.probe_strategy == "headFirst" ||
+              effective_mp.probe_strategy == "headOnly") {
+            if (connection_pool_.Acquire(control, shutting_down_)) {
+              HINTERNET hHead = open_request(hSession, hConnect, "HEAD", {}, "");
+              if (hHead) {
+                DWORD st = 0;
+                DWORD sz = sizeof(st);
+                WinHttpQueryHeaders(
+                    hHead, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+                    WINHTTP_HEADER_NAME_BY_INDEX, &st, &sz,
+                    WINHTTP_NO_HEADER_INDEX);
+                int code = static_cast<int>(st);
+                if (code >= 200 && code < 300) {
+                  std::string ar =
+                      AsciiLower(QueryWinHttpHeader(hHead, L"Accept-Ranges"));
+                  wchar_t cl_buf[64] = {0};
+                  DWORD cl_len = sizeof(cl_buf);
+                  int64_t cl = -1;
+                  if (WinHttpQueryHeaders(hHead, WINHTTP_QUERY_CONTENT_LENGTH,
+                                          WINHTTP_HEADER_NAME_BY_INDEX, cl_buf,
+                                          &cl_len, WINHTTP_NO_HEADER_INDEX)) {
+                    cl = _wtoi64(cl_buf);
+                  }
+                  if (ar.find("bytes") != std::string::npos && cl > 0) {
+                    probed_total = cl;
+                    probed_etag = QueryWinHttpHeader(hHead, L"ETag");
+                    probed_lm = QueryWinHttpHeader(hHead, L"Last-Modified");
+                    use_mp = true;
+                  }
                 }
-                if (ar.find("bytes") != std::string::npos && cl > 0) {
-                  probed_total = cl;
-                  probed_etag = QueryWinHttpHeader(hHead, L"ETag");
-                  probed_lm = QueryWinHttpHeader(hHead, L"Last-Modified");
-                  use_mp = true;
-                }
+                control->DetachAndCloseRequest(hHead);
               }
-              control->DetachAndCloseRequest(hHead);
+              connection_pool_.Release();
             }
-            connection_pool_.Release();
+            if (!use_mp && effective_mp.probe_strategy == "headOnly" &&
+                !effective_mp.fallback_to_single_stream) {
+              probe_failed_hard = true;
+              err_code = "multipart_not_supported";
+              err_msg = "Server HEAD probe does not support multipart ranges";
+              err_recoverable = false;
+            }
           }
-          if (!use_mp && effective_mp.probe_strategy == "headOnly" &&
-              !effective_mp.fallback_to_single_stream) {
-            probe_failed_hard = true;
-            err_code = "multipart_not_supported";
-            err_msg = "Server HEAD probe does not support multipart ranges";
-            err_recoverable = false;
-          }
-        }
 
-        if (!use_mp && !probe_failed_hard &&
-            effective_mp.probe_strategy != "headOnly") {
-          if (connection_pool_.Acquire(control, shutting_down_)) {
-            HINTERNET hProbe = open_request(
-                hSession, hConnect, "GET", {{"Range", "bytes=0-0"}}, "");
-            bool handoff = false;
-            if (hProbe) {
-              DWORD st = 0;
-              DWORD sz = sizeof(st);
-              WinHttpQueryHeaders(
-                  hProbe, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
-                  WINHTTP_HEADER_NAME_BY_INDEX, &st, &sz,
-                  WINHTTP_NO_HEADER_INDEX);
-              int code = static_cast<int>(st);
-              if (code == 206) {
-                std::string cr = QueryWinHttpHeader(hProbe, L"Content-Range");
-                probed_total = ParseTotalFromContentRange(cr);
-                probed_etag = QueryWinHttpHeader(hProbe, L"ETag");
-                probed_lm = QueryWinHttpHeader(hProbe, L"Last-Modified");
-                if (probed_total > 0) {
-                  use_mp = true;
+          if (!use_mp && !probe_failed_hard &&
+              effective_mp.probe_strategy != "headOnly") {
+            if (connection_pool_.Acquire(control, shutting_down_)) {
+              HINTERNET hProbe = open_request(
+                  hSession, hConnect, "GET", {{"Range", "bytes=0-0"}}, "");
+              bool handoff = false;
+              if (hProbe) {
+                DWORD st = 0;
+                DWORD sz = sizeof(st);
+                WinHttpQueryHeaders(
+                    hProbe, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+                    WINHTTP_HEADER_NAME_BY_INDEX, &st, &sz,
+                    WINHTTP_NO_HEADER_INDEX);
+                int code = static_cast<int>(st);
+                if (code == 206) {
+                  std::string cr = QueryWinHttpHeader(hProbe, L"Content-Range");
+                  probed_total = ParseTotalFromContentRange(cr);
+                  probed_etag = QueryWinHttpHeader(hProbe, L"ETag");
+                  probed_lm = QueryWinHttpHeader(hProbe, L"Last-Modified");
+                  if (probed_total > 0) {
+                    use_mp = true;
+                  } else if (!effective_mp.fallback_to_single_stream) {
+                    probe_failed_hard = true;
+                    err_code = "multipart_not_supported";
+                    err_msg = "Server returned 206 without known total size";
+                    err_recoverable = false;
+                  }
+                } else if (code == 200) {
+                  if (!effective_mp.fallback_to_single_stream) {
+                    probe_failed_hard = true;
+                    err_code = "multipart_not_supported";
+                    err_msg = "Server ignored Range header and returned 200";
+                    err_recoverable = false;
+                  } else {
+                    reusable_200 = hProbe;
+                    reusable_holds_permit = true;
+                    handoff = true;
+                  }
+                } else if (code != 416) {
+                  probe_failed_hard = true;
+                  err_code = "http_error";
+                  err_msg = "HTTP status " + std::to_string(code);
+                  err_http_status = code;
+                  err_recoverable =
+                      (code == 408 || code == 429 || (code >= 500 && code <= 599));
                 } else if (!effective_mp.fallback_to_single_stream) {
                   probe_failed_hard = true;
                   err_code = "multipart_not_supported";
-                  err_msg = "Server returned 206 without known total size";
+                  err_msg = "HTTP 416 Range Not Satisfiable";
+                  err_http_status = 416;
                   err_recoverable = false;
                 }
-              } else if (code == 200) {
-                if (!effective_mp.fallback_to_single_stream) {
-                  probe_failed_hard = true;
-                  err_code = "multipart_not_supported";
-                  err_msg = "Server ignored Range header and returned 200";
-                  err_recoverable = false;
-                } else {
-                  reusable_200 = hProbe;
-                  reusable_holds_permit = true;
-                  handoff = true;
-                }
-              } else if (code != 416) {
-                probe_failed_hard = true;
-                err_code = "http_error";
-                err_msg = "HTTP status " + std::to_string(code);
-                err_http_status = code;
-                err_recoverable =
-                    (code == 408 || code == 429 || (code >= 500 && code <= 599));
-              } else if (!effective_mp.fallback_to_single_stream) {
-                probe_failed_hard = true;
-                err_code = "multipart_not_supported";
-                err_msg = "HTTP 416 Range Not Satisfiable";
-                err_http_status = 416;
-                err_recoverable = false;
+                if (!handoff) control->DetachAndCloseRequest(hProbe);
               }
-              if (!handoff) control->DetachAndCloseRequest(hProbe);
+              if (!handoff) connection_pool_.Release();
             }
-            if (!handoff) connection_pool_.Release();
           }
-        }
 
-        if (probe_failed_hard) {
-          completed_ok = false;
-        } else if (reusable_200) {
-          completed_ok = run_single_stream(reusable_200, reusable_holds_permit);
-        } else if (use_mp && probed_total >= effective_mp.min_file_size_bytes) {
-          auto planned = PlanChunks(probed_total, effective_mp);
-          if (planned.size() >= 2) {
-            SidecarMetadata state;
-            state.version = 1;
-            state.url = snapshot.url;
-            state.total_bytes = probed_total;
-            state.etag = probed_etag;
-            state.last_modified = probed_lm;
-            state.chunks = std::move(planned);
-            completed_ok = run_multipart_state(std::move(state), true);
+          if (probe_failed_hard) {
+            completed_ok = false;
+          } else if (reusable_200) {
+            completed_ok = run_single_stream(reusable_200, reusable_holds_permit);
+          } else if (use_mp && probed_total >= effective_mp.min_file_size_bytes) {
+            auto planned = PlanChunks(probed_total, effective_mp);
+            if (planned.size() >= 2) {
+              SidecarMetadata state;
+              state.version = 1;
+              state.url = snapshot.url;
+              state.total_bytes = probed_total;
+              state.etag = probed_etag;
+              state.last_modified = probed_lm;
+              state.chunks = std::move(planned);
+              completed_ok = run_multipart_state(std::move(state), true);
+            } else {
+              completed_ok = run_single_stream(nullptr, false);
+            }
           } else {
             completed_ok = run_single_stream(nullptr, false);
           }
-        } else {
-          completed_ok = run_single_stream(nullptr, false);
         }
       }
+
+      if (completed_ok || !err_recoverable || attempt >= snapshot.max_retries ||
+          control->stopped.load() || shutting_down_.load()) {
+        break;
+      }
+      {
+        std::lock_guard<std::mutex> lock(state_mutex_);
+        auto it = tasks_.find(task_id);
+        if (it != tasks_.end() && it->second.status == "running") {
+          it->second.retry_count = attempt + 1;
+          it->second.updated_at_ms = NowMs();
+          EmitTaskUpdate(it->second);
+        }
+      }
+      int64_t delay_ms = (std::min)(
+          effective_mp.retry_max_delay_ms,
+          task_retry_base * (1LL << (std::min)(attempt, 10)));
+      SleepInterruptibly(delay_ms, control->stopped, shutting_down_);
     }
   }
 
@@ -2509,6 +2694,10 @@ void XueHuaNaviteBackgroundDownloaderPlugin::RunDownloadWorker(
   if (hSession) WinHttpCloseHandle(hSession);
 
   if (control->stopped.load() || shutting_down_.load()) {
+    if (control->delete_partial_on_exit.load()) {
+      fs::remove(part_path, ec);
+      DeleteSidecarFiles(snapshot.save_path);
+    }
     std::lock_guard<std::mutex> lock(state_mutex_);
     EraseActiveControlLocked(task_id, control);
     ScheduleQueueLocked();
@@ -2533,11 +2722,7 @@ void XueHuaNaviteBackgroundDownloaderPlugin::RunDownloadWorker(
     if (!snapshot.expected_checksum.empty()) {
       computed_hash =
           ComputeFileChecksum(part_path, snapshot.checksum_algorithm);
-      std::string exp_lower = snapshot.expected_checksum;
-      std::transform(exp_lower.begin(), exp_lower.end(), exp_lower.begin(),
-                     [](unsigned char ch) {
-                       return static_cast<char>(std::tolower(ch));
-                     });
+      std::string exp_lower = AsciiLower(snapshot.expected_checksum);
       if (computed_hash != exp_lower) {
         fs::remove(part_path, ec);
         DeleteSidecarFiles(snapshot.save_path);
@@ -2561,10 +2746,19 @@ void XueHuaNaviteBackgroundDownloaderPlugin::RunDownloadWorker(
       }
     }
 
-    if (!::MoveFileExW(part_path.c_str(), dest_path.c_str(),
-                       MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
-      fs::remove(dest_path, ec);
-      fs::rename(part_path, dest_path, ec);
+    bool moved = ::MoveFileExW(part_path.c_str(), dest_path.c_str(),
+                               MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != 0;
+    if (!moved) {
+      std::error_code rm_ec;
+      fs::remove(dest_path, rm_ec);
+      std::error_code rn_ec;
+      fs::rename(part_path, dest_path, rn_ec);
+      moved = !rn_ec;
+    }
+    if (!moved) {
+      fail_and_exit("storage_error", "Failed to move completed file into place",
+                    0, false);
+      return;
     }
     DeleteSidecarFiles(snapshot.save_path);
 

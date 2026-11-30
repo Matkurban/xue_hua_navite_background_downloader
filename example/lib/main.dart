@@ -958,26 +958,7 @@ class _DownloaderDashboardPageState extends State<DownloaderDashboardPage> {
             ),
             if (task.isMultipart && task.chunks.isNotEmpty) ...<Widget>[
               const SizedBox(height: 6),
-              Row(
-                children: task.chunks
-                    .map(
-                      (chunk) => Expanded(
-                        child: Padding(
-                          padding: const EdgeInsets.symmetric(horizontal: 1.5),
-                          child: Tooltip(
-                            message:
-                                'Chunk #${chunk.index + 1}: ${(chunk.progress * 100).toStringAsFixed(0)}% (${chunk.status.name})',
-                            child: LinearProgressIndicator(
-                              value: chunk.progress,
-                              minHeight: 4,
-                              borderRadius: BorderRadius.circular(2),
-                            ),
-                          ),
-                        ),
-                      ),
-                    )
-                    .toList(),
-              ),
+              _buildChunkProgressBar(task.chunks),
             ],
             const SizedBox(height: 8),
             Wrap(
@@ -1062,6 +1043,64 @@ class _DownloaderDashboardPageState extends State<DownloaderDashboardPage> {
           ],
         ),
       ),
+    );
+  }
+
+  Widget _buildChunkProgressBar(List<DownloadChunk> chunks) {
+    const int maxSegments = 32;
+    final List<({double progress, bool completed, bool failed})> segments;
+    if (chunks.length <= maxSegments) {
+      segments = chunks
+          .map(
+            (c) => (
+              progress: c.progress.clamp(0.0, 1.0),
+              completed: c.isCompleted,
+              failed: c.status == DownloadChunkStatus.failed,
+            ),
+          )
+          .toList();
+    } else {
+      segments = List.generate(maxSegments, (bucket) {
+        final start = (bucket * chunks.length) ~/ maxSegments;
+        final end = ((bucket + 1) * chunks.length) ~/ maxSegments;
+        int totalBytes = 0;
+        int downloadedBytes = 0;
+        bool allCompleted = true;
+        bool anyFailed = false;
+        for (int i = start; i < end; i++) {
+          final c = chunks[i];
+          totalBytes += c.totalBytes;
+          downloadedBytes += c.downloadedBytes;
+          if (!c.isCompleted) allCompleted = false;
+          if (c.status == DownloadChunkStatus.failed) anyFailed = true;
+        }
+        final ratio = totalBytes > 0
+            ? (downloadedBytes / totalBytes).clamp(0.0, 1.0)
+            : (allCompleted ? 1.0 : 0.0);
+        return (progress: ratio, completed: allCompleted, failed: anyFailed);
+      });
+    }
+
+    return Row(
+      children: segments
+          .map(
+            (seg) => Expanded(
+              child: Padding(
+                padding: const EdgeInsets.symmetric(horizontal: 1),
+                child: LinearProgressIndicator(
+                  value: seg.progress,
+                  minHeight: 4,
+                  borderRadius: BorderRadius.circular(2),
+                  color: seg.failed
+                      ? Theme.of(context).colorScheme.error
+                      : seg.completed
+                      ? Colors.green
+                      : Theme.of(context).colorScheme.primary,
+                ),
+              ),
+            ),
+          )
+          .toList(),
     );
   }
 

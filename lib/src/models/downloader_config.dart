@@ -242,6 +242,12 @@ class DownloaderConfig {
     );
   }
 
+  /// 比较两个 [DownloaderConfig] 实例的字段值是否完全相等。
+  ///
+  /// Compares two [DownloaderConfig] instances for value equality.
+  ///
+  /// - [other]：待比较的目标对象。/ The object to compare with.
+  /// 返回 / Returns: 字段值完全一致时返回 `true`。/ `true` if all fields match.
   @override
   bool operator ==(Object other) {
     if (identical(this, other)) return true;
@@ -264,6 +270,9 @@ class DownloaderConfig {
         other.maxRedirects == maxRedirects;
   }
 
+  /// 计算与 [operator ==] 一致的无序哈希值。
+  ///
+  /// Computes a hash code consistent with [operator ==] using unordered map hashing.
   @override
   int get hashCode => Object.hash(
     maxConcurrentTasks,
@@ -274,7 +283,7 @@ class DownloaderConfig {
     notificationChannelId,
     notificationChannelName,
     userAgent,
-    Object.hashAll(
+    Object.hashAllUnordered(
       defaultHeaders.entries.map((e) => Object.hash(e.key, e.value)),
     ),
     autoResumeOnStartup,
@@ -286,6 +295,9 @@ class DownloaderConfig {
     maxRedirects,
   );
 
+  /// 返回便于调试日志输出的字符串表示。
+  ///
+  /// Returns a debug-friendly string representation of this configuration.
   @override
   String toString() =>
       'DownloaderConfig(maxConcurrentTasks: $maxConcurrentTasks, '

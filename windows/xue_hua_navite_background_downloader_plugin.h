@@ -256,18 +256,33 @@ class XueHuaNaviteBackgroundDownloaderPlugin : public flutter::Plugin {
    * @brief 管理单任务下全部在途 WinHTTP 请求句柄的控制对象 / Manages multiple active WinHTTP handles per task.
    */
   struct WorkerControl {
+    /** 是否已请求停止该任务的工作线程 / Whether worker stop has been requested. */
     std::atomic<bool> stopped{false};
+    /** 退出时是否应删除临时文件与分片元数据（取消/移除场景） / Whether worker should delete .part and .part.meta on exit. */
+    std::atomic<bool> delete_partial_on_exit{false};
+    /** 保护 active_requests 的互斥锁 / Mutex guarding active_requests. */
     std::mutex request_mutex;
+    /** 当前活跃的 WinHTTP 请求句柄列表 / Currently active WinHTTP request handles. */
     std::vector<void*> active_requests;
 
-    /** @brief 注册一个在途 HINTERNET 请求句柄 / Registers an active HINTERNET request handle. */
+    /**
+     * @brief 注册一个在途 HINTERNET 请求句柄 / Registers an active HINTERNET request handle.
+     * @param req WinHTTP 请求句柄 / WinHTTP request handle.
+     * @return 注册成功返回 true，已停止则返回 false / True if attached, false if stopped.
+     */
     bool AttachRequest(void* req);
-    /** @brief 注销并关闭指定 HINTERNET 请求句柄 / Detaches and closes a specific HINTERNET request handle. */
+    /**
+     * @brief 注销并关闭指定 HINTERNET 请求句柄 / Detaches and closes a specific HINTERNET request handle.
+     * @param req WinHTTP 请求句柄 / WinHTTP request handle.
+     */
     void DetachAndCloseRequest(void* req);
     /** @brief 在锁外关闭全部在途请求句柄（不置 stopped） / Closes all active handles outside lock without setting stopped. */
     void DisconnectAllRequests();
-    /** @brief 设置停止标志并在锁外关闭全部在途句柄 / Marks stopped and closes all active handles outside lock. */
-    void Cancel();
+    /**
+     * @brief 设置停止标志并在锁外关闭全部在途句柄 / Marks stopped and closes all active handles outside lock.
+     * @param delete_partial 退出时是否删除临时文件与元数据 / Whether to delete partial files on exit.
+     */
+    void Cancel(bool delete_partial = false);
   };
 
   /**
@@ -313,58 +328,88 @@ class XueHuaNaviteBackgroundDownloaderPlugin : public flutter::Plugin {
     int64_t last_refill_ms_ = 0;
   };
 
+  /** @brief 跟踪后台工作线程及其完成标志的结构体 / Tracks a worker thread and its completion flag. */
   struct WorkerThreadEntry {
+    /** 工作线程对象 / Worker thread instance. */
     std::thread thread;
+    /** 线程退出时置为 true 的原子标志 / Atomic flag set to true when the worker finishes. */
     std::shared_ptr<std::atomic<bool>> finished;
   };
 
+  /** @brief 待在平台线程投递的 Windows 托盘气球通知负载 / Pending Windows tray balloon notification payload. */
   struct PendingNotification {
+    /** 通知标题（UTF-16） / Notification title (UTF-16). */
     std::wstring title;
+    /** 通知正文（UTF-16） / Notification body (UTF-16). */
     std::wstring body;
+    /** 托盘图标提示级别标志 / Balloon info flags (e.g., NIIF_INFO / NIIF_ERROR). */
     DWORD info_flags = 0;
   };
 
+  /** @brief 在持锁状态下创建或重置下载任务并清理旧临时文件 / Creates or resets a download task under state_mutex_. */
   TaskRecord CreateOrResetTaskLocked(
       const flutter::EncodableMap& args,
       std::vector<std::shared_ptr<WorkerControl>>* controls_to_cancel);
+  /** @brief 在持锁状态下暂停指定任务 / Pauses a task under state_mutex_. */
   TaskRecord* PauseLocked(
       const std::string& task_id,
       std::vector<std::shared_ptr<WorkerControl>>* controls_to_cancel);
+  /** @brief 在持锁状态下恢复已暂停或失败的任务 / Resumes a paused or failed task under state_mutex_. */
   TaskRecord* ResumeLocked(const std::string& task_id);
+  /** @brief 在持锁状态下取消任务并按需删除临时文件 / Cancels a task under state_mutex_. */
   TaskRecord* CancelLocked(
       const std::string& task_id, bool delete_partial,
       std::vector<std::shared_ptr<WorkerControl>>* controls_to_cancel);
+  /** @brief 在持锁状态下重试任务 / Retries a task under state_mutex_. */
   TaskRecord* RetryLocked(
       const std::string& task_id,
       std::vector<std::shared_ptr<WorkerControl>>* controls_to_cancel);
+  /** @brief 在持锁状态下移除任务记录并按需删除文件 / Removes a task record under state_mutex_. */
   bool RemoveTaskLocked(
       const std::string& task_id, bool delete_file,
       std::vector<std::shared_ptr<WorkerControl>>* controls_to_cancel);
 
+  /** @brief 从磁盘同步 .part 与 .part.meta 进度至任务记录 / Syncs downloaded bytes and chunks from disk. */
   void SyncDownloadedBytesFromDiskLocked(TaskRecord* rec);
+  /** @brief 按优先级调度排队中的任务直至并发上限 / Schedules queued tasks by priority up to concurrency limit. */
   void ScheduleQueueLocked();
+  /** @brief 回收并 join 已退出的后台工作线程 / Joins and reaps finished worker threads. */
   void ReapFinishedWorkersLocked();
+  /** @brief 从活跃控制表中安全移除指定工作控制对象 / Removes active WorkerControl if it matches. */
   void EraseActiveControlLocked(const std::string& task_id,
                                 const std::shared_ptr<WorkerControl>& control);
+  /** @brief 执行单任务的探测、分片/单流下载、重试、校验与原子落盘 / Executes probe, multipart/single download, retries, checksum, and commit. */
   void RunDownloadWorker(std::string task_id,
                          std::shared_ptr<WorkerControl> control,
                          std::shared_ptr<std::atomic<bool>> finished_flag);
+  /** @brief 将任务快照投递到平台线程事件通道 / Dispatches task snapshot to Flutter EventChannel on platform thread. */
   void EmitTaskUpdate(const TaskRecord& record);
+  /** @brief 创建用于跨线程事件派发的隐藏消息窗口 / Creates hidden message-only window for platform-thread dispatch. */
   void StartEventDispatcher();
+  /** @brief 停止并销毁隐藏消息窗口与托盘图标 / Stops and destroys message window and tray icon. */
   void StopEventDispatcher();
+  /** @brief 在平台线程刷新所有待发任务事件 / Flushes queued task updates on platform thread. */
   void FlushTaskUpdates();
+  /** @brief 在平台线程刷新所有待发系统通知 / Flushes queued tray notifications on platform thread. */
   void FlushNotifications();
+  /** @brief 清理托盘通知图标并取消定时器 / Removes tray icon and kills cleanup timer. */
   void CleanupTrayIcon(HWND hwnd);
+  /** @brief 隐藏消息窗口过程函数 / Window procedure for hidden event-dispatch window. */
   static LRESULT CALLBACK EventDispatcherWndProc(HWND hwnd,
                                                  UINT message,
                                                  WPARAM wparam,
                                                  LPARAM lparam);
+  /** @brief 构造并投递完成/失败系统通知 / Enqueues completion or failure tray notification. */
   void ShowSystemNotification(const TaskRecord& record,
                               bool notifications_enabled);
 
+  /** @brief 原子持久化全部任务至 TSV 文件 / Atomically persists tasks to TSV file. */
   void PersistTasksLocked();
+  /** @brief 启动时从 TSV 文件恢复任务列表 / Loads persisted tasks from TSV file on startup. */
   void LoadPersistedTasksLocked();
+  /** @brief 返回持久化 TSV 文件完整路径 / Returns full path to the persistence TSV file. */
   std::string GetPersistenceFilePath() const;
+  /** @brief 返回 Windows 默认下载目录并确保存在 / Returns and ensures default Windows download directory. */
   std::string GetDefaultDownloadDirectory() const;
 
   mutable std::mutex state_mutex_;

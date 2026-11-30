@@ -72,6 +72,8 @@ public final class XueHuaNaviteBackgroundDownloaderPlugin: NSObject,
 
   // 运行时状态 / Runtime state (guarded by stateQueue)
   private var tasks: [String: TaskRecord] = [:]
+  private var activeTaskIds: Set<String> = []
+  private var taskGenerations: [String: UInt64] = [:]
   private var activeSingleSessions: [Int: ActiveTransfer] = [:]
   private var taskIdToSingleSessionId: [String: Int] = [:]
   private var activeProbes: [Int: ActiveProbeTransfer] = [:]
@@ -505,24 +507,24 @@ public final class XueHuaNaviteBackgroundDownloaderPlugin: NSObject,
   /// Returns the number of currently active download tasks (counted by task, not chunks).
   ///
   /// - Returns: 活跃任务数 / Active task count.
+  private func nextGenerationLocked(for taskId: String) -> UInt64 {
+    let next = (taskGenerations[taskId] ?? 0) &+ 1
+    taskGenerations[taskId] = next
+    return next
+  }
+
   private func activeTaskCountLocked() -> Int {
-    var ids = Set<String>()
-    for id in taskIdToSingleSessionId.keys { ids.insert(id) }
-    for id in taskIdToProbeSessionId.keys { ids.insert(id) }
-    for id in activeMultipartContexts.keys { ids.insert(id) }
-    return ids.count
+    return activeTaskIds.count
   }
 
   /// 检查指定任务当前是否处于活跃网络执行状态。
   ///
-  /// Checks whether [taskId] is currently active in probe, single-stream, or multipart execution.
+  /// Checks whether [taskId] is currently active in probe, single-stream, multipart, or checksum execution.
   ///
   /// - Parameter taskId: 任务唯一 ID / Task identifier.
   /// - Returns: 活跃时返回 `true` / `true` if active.
   private func isTaskActiveLocked(_ taskId: String) -> Bool {
-    return taskIdToSingleSessionId[taskId] != nil
-      || taskIdToProbeSessionId[taskId] != nil
-      || activeMultipartContexts[taskId] != nil
+    return activeTaskIds.contains(taskId)
   }
 
   /// 停止指定任务所有在途网络请求（探测、单流或全部分片）并安全关闭文件句柄。
@@ -533,6 +535,8 @@ public final class XueHuaNaviteBackgroundDownloaderPlugin: NSObject,
   ///   - taskId: 任务唯一 ID / Task identifier.
   ///   - flushMeta: 是否在关闭前落盘 `.part.meta` / Whether to flush `.part.meta` before closing.
   private func stopActiveTransfersLocked(taskId: String, flushMeta: Bool) {
+    activeTaskIds.remove(taskId)
+    _ = nextGenerationLocked(for: taskId)
     if let probeId = taskIdToProbeSessionId.removeValue(forKey: taskId),
       let probe = activeProbes.removeValue(forKey: probeId)
     {
@@ -552,6 +556,7 @@ public final class XueHuaNaviteBackgroundDownloaderPlugin: NSObject,
     }
     if let ctx = activeMultipartContexts.removeValue(forKey: taskId) {
       ctx.aborted = true
+      ctx.pendingPermitCount = 0
       let chunkTasks = Array(ctx.activeChunkTasks.values)
       ctx.activeChunkTasks.removeAll()
       for ct in chunkTasks {
@@ -581,6 +586,7 @@ public final class XueHuaNaviteBackgroundDownloaderPlugin: NSObject,
     let rawId = (args["taskId"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
     let taskId = (rawId?.isEmpty == false) ? rawId! : UUID().uuidString
 
+    let previousSavePath = tasks[taskId]?.savePath
     stopActiveTransfersLocked(taskId: taskId, flushMeta: false)
 
     let rawDir = (args["saveDirectory"] as? String)?.trimmingCharacters(
@@ -607,6 +613,11 @@ public final class XueHuaNaviteBackgroundDownloaderPlugin: NSObject,
       fileName: initialName,
       conflictResolution: conflict
     )
+    if let prevPath = previousSavePath, prevPath != resolvedURL.path {
+      try? FileManager.default.removeItem(atPath: prevPath + ".part")
+      Self.deleteSidecarFiles(savePath: prevPath)
+    }
+    try? FileManager.default.removeItem(atPath: resolvedURL.path + ".part")
     Self.deleteSidecarFiles(savePath: resolvedURL.path)
 
     var mergedHeaders = defaultHeaders
@@ -952,6 +963,8 @@ public final class XueHuaNaviteBackgroundDownloaderPlugin: NSObject,
       && effectiveMp.threadsPerTask > 1
       && record.method.uppercased() == "GET"
 
+    activeTaskIds.insert(record.taskId)
+    _ = nextGenerationLocked(for: record.taskId)
     record.status = "running"
     record.updatedAtMs = Self.nowMs()
     emitTaskUpdate(record)
@@ -1017,10 +1030,10 @@ public final class XueHuaNaviteBackgroundDownloaderPlugin: NSObject,
       req.httpMethod = isHeadProbe ? "HEAD" : "GET"
       req.timeoutInterval = Double(self.readTimeoutMs) / 1000.0
       req.setValue(self.userAgent, forHTTPHeaderField: "User-Agent")
-      req.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
       for (k, v) in current.headers {
         req.setValue(v, forHTTPHeaderField: k)
       }
+      req.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
       if !isHeadProbe {
         req.setValue("bytes=0-0", forHTTPHeaderField: "Range")
       }
@@ -1057,16 +1070,22 @@ public final class XueHuaNaviteBackgroundDownloaderPlugin: NSObject,
         return
       }
       let partPath = current.savePath + ".part"
+      if FileManager.default.fileExists(atPath: current.savePath + ".part.meta") {
+        try? FileManager.default.removeItem(atPath: partPath)
+        Self.deleteSidecarFiles(savePath: current.savePath)
+        current.eTag = nil
+        current.lastModified = nil
+      }
       let existingOffset = current.allowPause ? Self.fileSize(atPath: partPath) : 0
 
       var urlRequest = URLRequest(url: requestURL)
       urlRequest.httpMethod = current.method
       urlRequest.timeoutInterval = Double(self.readTimeoutMs) / 1000.0
       urlRequest.setValue(self.userAgent, forHTTPHeaderField: "User-Agent")
-      urlRequest.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
       for (k, v) in current.headers {
         urlRequest.setValue(v, forHTTPHeaderField: k)
       }
+      urlRequest.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
       if existingOffset > 0 {
         urlRequest.setValue("bytes=\(existingOffset)-", forHTTPHeaderField: "Range")
         if let eTag = current.eTag, !eTag.isEmpty {
@@ -1216,16 +1235,20 @@ public final class XueHuaNaviteBackgroundDownloaderPlugin: NSObject,
     guard let record = tasks[ctx.taskId], record.status == "running" else { return }
     guard let requestURL = URL(string: record.url) else { return }
 
-    while ctx.activeChunkTasks.count < ctx.mp.threadsPerTask && !ctx.pendingChunkIndices.isEmpty {
+    while (ctx.activeChunkTasks.count + ctx.pendingPermitCount) < ctx.mp.threadsPerTask
+      && !ctx.pendingChunkIndices.isEmpty
+    {
       let chunkIdx = ctx.pendingChunkIndices.removeFirst()
       guard chunkIdx >= 0 && chunkIdx < ctx.state.chunks.count else { continue }
       let chunk = ctx.state.chunks[chunkIdx]
       if chunk.isCompleted { continue }
       chunk.status = "running"
+      ctx.pendingPermitCount += 1
 
       let taskId = ctx.taskId
       acquireConnectionPermitLocked { [weak self] in
         guard let self = self else { return }
+        ctx.pendingPermitCount = max(0, ctx.pendingPermitCount - 1)
         guard let activeCtx = self.activeMultipartContexts[taskId],
           activeCtx === ctx,
           !activeCtx.aborted,
@@ -1242,10 +1265,10 @@ public final class XueHuaNaviteBackgroundDownloaderPlugin: NSObject,
         req.httpMethod = "GET"
         req.timeoutInterval = Double(self.readTimeoutMs) / 1000.0
         req.setValue(self.userAgent, forHTTPHeaderField: "User-Agent")
-        req.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
         for (k, v) in current.headers {
           req.setValue(v, forHTTPHeaderField: k)
         }
+        req.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
         req.setValue("bytes=\(rangeStart)-\(rangeEnd)", forHTTPHeaderField: "Range")
         if activeCtx.mp.validateRangeConsistency,
           let validator = activeCtx.state.eTag ?? activeCtx.state.lastModified,
@@ -1259,7 +1282,8 @@ public final class XueHuaNaviteBackgroundDownloaderPlugin: NSObject,
           taskId: taskId,
           context: activeCtx,
           chunk: chunk,
-          dataTask: dataTask
+          dataTask: dataTask,
+          requestedStart: rangeStart
         )
         activeCtx.activeChunkTasks[dataTask.taskIdentifier] = ct
         self.chunkSessionToContext[dataTask.taskIdentifier] = ct
@@ -1465,7 +1489,31 @@ public final class XueHuaNaviteBackgroundDownloaderPlugin: NSObject,
       return
     }
 
+    if statusCode == 416 {
+      if ct.context.mp.validateRangeConsistency {
+        ct.remoteChanged = true
+      }
+      completionHandler(.cancel)
+      return
+    }
+
     if statusCode != 206 {
+      completionHandler(.cancel)
+      return
+    }
+
+    let contentRange = httpResp?.value(forHTTPHeaderField: "Content-Range")
+    let parsedRange = Self.parseContentRange(contentRange)
+    let expectedTotal = ct.context.state.totalBytes
+    if parsedRange == nil
+      || parsedRange!.start != ct.requestedStart
+      || (parsedRange!.total > 0 && expectedTotal > 0 && parsedRange!.total != expectedTotal)
+    {
+      if ct.context.mp.validateRangeConsistency {
+        ct.remoteChanged = true
+      } else {
+        ct.rangeNotSupported = true
+      }
       completionHandler(.cancel)
       return
     }
@@ -1596,7 +1644,8 @@ public final class XueHuaNaviteBackgroundDownloaderPlugin: NSObject,
     dataTask: URLSessionDataTask,
     didReceive data: Data
   ) {
-    stateQueue.async {
+    stateQueue.async { [weak self] in
+      guard let self = self else { return }
       let tid = dataTask.taskIdentifier
 
       // 1. 分片数据写入 / Multipart chunk positional write
@@ -1800,11 +1849,13 @@ public final class XueHuaNaviteBackgroundDownloaderPlugin: NSObject,
       transfer.fileHandle = nil
 
       guard let record = self.tasks[transfer.taskId] else {
+        self.activeTaskIds.remove(transfer.taskId)
         self.scheduleQueueLocked()
         return
       }
 
       if transfer.stoppedIntentionally {
+        self.activeTaskIds.remove(transfer.taskId)
         self.scheduleQueueLocked()
         return
       }
@@ -2089,6 +2140,10 @@ public final class XueHuaNaviteBackgroundDownloaderPlugin: NSObject,
       retryable = false
       errCode = "disk_error"
       errMsg = writeErr
+    } else if ct.rangeNotSupported {
+      retryable = false
+      errCode = "range_not_supported"
+      errMsg = "Chunk \(ct.chunk.index) Content-Range mismatch"
     } else if ct.httpStatusCode != 0 && ct.httpStatusCode != 206 {
       let st = ct.httpStatusCode
       retryable = (st == 408 || st == 429 || (500...599).contains(st))
@@ -2176,6 +2231,8 @@ public final class XueHuaNaviteBackgroundDownloaderPlugin: NSObject,
     record.chunks = []
 
     if ctx.allowResetOnChange, let requestURL = URL(string: record.url) {
+      activeTaskIds.insert(record.taskId)
+      _ = nextGenerationLocked(for: record.taskId)
       let useHead = (ctx.mp.probeStrategy == "headFirst" || ctx.mp.probeStrategy == "headOnly")
       startProbeLocked(
         record: record,
@@ -2205,6 +2262,7 @@ public final class XueHuaNaviteBackgroundDownloaderPlugin: NSObject,
   /// - Parameter record: 已下载完毕的任务记录 / Completed [TaskRecord].
   private func finalizeCompletedFileLocked(record: TaskRecord) {
     let taskId = record.taskId
+    let generation = taskGenerations[taskId] ?? 0
     let partURL = URL(fileURLWithPath: record.savePath + ".part")
     let destURL = URL(fileURLWithPath: record.savePath)
     let expectedChecksum = record.expectedChecksum
@@ -2213,12 +2271,22 @@ public final class XueHuaNaviteBackgroundDownloaderPlugin: NSObject,
 
     checksumQueue.async { [weak self] in
       guard let self = self else { return }
+      let checkStillRunning: () -> Bool = {
+        var valid = false
+        self.stateQueue.sync {
+          valid = (self.tasks[taskId]?.status == "running" && self.taskGenerations[taskId] == generation)
+        }
+        return valid
+      }
+
+      if !checkStillRunning() { return }
       let partSize = Self.fileSize(atPath: partURL.path)
       if let expSize = expectedFileSize, expSize > 0, partSize != expSize {
+        if !checkStillRunning() { return }
         try? FileManager.default.removeItem(at: partURL)
         Self.deleteSidecarFiles(savePath: destURL.path)
         self.stateQueue.async {
-          if let current = self.tasks[taskId] {
+          if let current = self.tasks[taskId], current.status == "running", self.taskGenerations[taskId] == generation {
             self.failTaskLocked(
               current,
               code: "size_mismatch",
@@ -2235,11 +2303,12 @@ public final class XueHuaNaviteBackgroundDownloaderPlugin: NSObject,
       var computedHash: String? = nil
       if let expected = expectedChecksum, !expected.isEmpty {
         computedHash = Self.computeChecksum(fileURL: partURL, algorithm: checksumAlgorithm)
+        if !checkStillRunning() { return }
         if computedHash?.lowercased() != expected.lowercased() {
           try? FileManager.default.removeItem(at: partURL)
           Self.deleteSidecarFiles(savePath: destURL.path)
           self.stateQueue.async {
-            if let current = self.tasks[taskId] {
+            if let current = self.tasks[taskId], current.status == "running", self.taskGenerations[taskId] == generation {
               current.computedChecksum = computedHash
               self.failTaskLocked(
                 current,
@@ -2255,6 +2324,7 @@ public final class XueHuaNaviteBackgroundDownloaderPlugin: NSObject,
         }
       }
 
+      if !checkStillRunning() { return }
       do {
         if FileManager.default.fileExists(atPath: destURL.path) {
           try FileManager.default.removeItem(at: destURL)
@@ -2263,7 +2333,7 @@ public final class XueHuaNaviteBackgroundDownloaderPlugin: NSObject,
         Self.deleteSidecarFiles(savePath: destURL.path)
       } catch {
         self.stateQueue.async {
-          if let current = self.tasks[taskId] {
+          if let current = self.tasks[taskId], current.status == "running", self.taskGenerations[taskId] == generation {
             self.failTaskLocked(
               current,
               code: "disk_error",
@@ -2279,10 +2349,15 @@ public final class XueHuaNaviteBackgroundDownloaderPlugin: NSObject,
 
       let finalSize = Self.fileSize(atPath: destURL.path)
       self.stateQueue.async {
-        guard let current = self.tasks[taskId] else {
+        guard let current = self.tasks[taskId],
+          current.status == "running",
+          self.taskGenerations[taskId] == generation
+        else {
+          self.activeTaskIds.remove(taskId)
           self.scheduleQueueLocked()
           return
         }
+        self.activeTaskIds.remove(taskId)
         let now = Self.nowMs()
         current.downloadedBytes = finalSize
         if current.totalBytes <= 0 {
@@ -2328,16 +2403,19 @@ public final class XueHuaNaviteBackgroundDownloaderPlugin: NSObject,
     recoverable: Bool
   ) {
     if recoverable && record.retryCount < record.maxRetries {
+      activeTaskIds.remove(record.taskId)
+      _ = nextGenerationLocked(for: record.taskId)
       record.retryCount += 1
       record.status = "queued"
       record.activeChunkCount = 0
       record.updatedAtMs = Self.nowMs()
       emitTaskUpdate(record)
+      updateBackgroundKeepAliveLocked()
       let baseMs = record.retryBaseDelayMs ?? (record.multipartConfig ?? multipartConfig).retryBaseDelayMs
       let maxMs = (record.multipartConfig ?? multipartConfig).retryMaxDelayMs
       let delayMs = min(maxMs, baseMs * Int64(1 << min(record.retryCount - 1, 10)))
-      stateQueue.asyncAfter(deadline: .now() + Double(delayMs) / 1000.0) {
-        self.scheduleQueueLocked()
+      stateQueue.asyncAfter(deadline: .now() + Double(delayMs) / 1000.0) { [weak self] in
+        self?.scheduleQueueLocked()
       }
       return
     }
@@ -2367,6 +2445,8 @@ public final class XueHuaNaviteBackgroundDownloaderPlugin: NSObject,
     httpStatus: Int?,
     recoverable: Bool
   ) {
+    activeTaskIds.remove(record.taskId)
+    _ = nextGenerationLocked(for: record.taskId)
     record.status = "failed"
     record.bytesPerSecond = 0.0
     record.estimatedRemainingMs = -1
@@ -2381,6 +2461,7 @@ public final class XueHuaNaviteBackgroundDownloaderPlugin: NSObject,
     persistTasksLocked()
     emitTaskUpdate(record)
     postNotificationIfNeeded(for: record)
+    updateBackgroundKeepAliveLocked()
   }
 
   /// 在主线程向 Flutter 推送任务最新快照。
@@ -2525,22 +2606,36 @@ public final class XueHuaNaviteBackgroundDownloaderPlugin: NSObject,
       Self.deleteSidecarFiles(savePath: record.savePath)
       return
     }
-    if let sidecar = Self.readSidecarMetadata(savePath: record.savePath),
-      sidecar.isValid(for: record.url)
-    {
-      let sum = sidecar.chunks.reduce(Int64(0)) { $0 + $1.downloadedBytes }
-      record.isMultipart = true
-      record.chunkCount = sidecar.chunks.count
-      record.totalBytes = sidecar.totalBytes
-      record.downloadedBytes = sum
-      record.chunks = sidecar.chunks.map { c in
-        let copy = c.copy()
-        if copy.status == "running" { copy.status = "paused" }
-        return copy
+    let metaPath = record.savePath + ".part.meta"
+    if FileManager.default.fileExists(atPath: metaPath) {
+      if let sidecar = Self.readSidecarMetadata(savePath: record.savePath),
+        sidecar.isValid(for: record.url)
+      {
+        let sum = sidecar.chunks.reduce(Int64(0)) { $0 + $1.downloadedBytes }
+        record.isMultipart = true
+        record.chunkCount = sidecar.chunks.count
+        record.totalBytes = sidecar.totalBytes
+        record.downloadedBytes = sum
+        record.chunks = sidecar.chunks.map { c in
+          let copy = c.copy()
+          if copy.status == "running" { copy.status = "paused" }
+          return copy
+        }
+        if sidecar.totalBytes > 0 {
+          record.progress = min(1.0, max(0.0, Double(sum) / Double(sidecar.totalBytes)))
+        }
+        return
       }
-      if sidecar.totalBytes > 0 {
-        record.progress = min(1.0, max(0.0, Double(sum) / Double(sidecar.totalBytes)))
-      }
+      // Sidecar 损坏或 URL 失配：严禁回退读取预分配 .part 大小，直接清理
+      try? FileManager.default.removeItem(atPath: partPath)
+      Self.deleteSidecarFiles(savePath: record.savePath)
+      record.downloadedBytes = 0
+      record.progress = 0.0
+      record.eTag = nil
+      record.lastModified = nil
+      record.isMultipart = false
+      record.chunkCount = 1
+      record.chunks = []
       return
     }
     record.downloadedBytes = Self.fileSize(atPath: partPath)
@@ -2656,6 +2751,35 @@ public final class XueHuaNaviteBackgroundDownloaderPlugin: NSObject,
     let suffix = header[header.index(after: slash)...].trimmingCharacters(in: .whitespaces)
     if suffix == "*" { return -1 }
     return Int64(suffix) ?? -1
+  }
+
+  /// 解析完整 `Content-Range` 响应头（格式 `bytes <start>-<end>/<total>`）。
+  ///
+  /// Parses a full `Content-Range` header (`bytes <start>-<end>/<total>`).
+  ///
+  /// - Parameter header: `Content-Range` 响应头值 / `Content-Range` header value.
+  /// - Returns: `(start, end, total)` 元组，格式无效时返回 `nil` / Tuple of `(start, end, total)`, or `nil`.
+  private static func parseContentRange(_ header: String?) -> (start: Int64, end: Int64, total: Int64)? {
+    guard let raw = header?.trimmingCharacters(in: .whitespacesAndNewlines) else { return nil }
+    guard raw.lowercased().hasPrefix("bytes ") else { return nil }
+    let rest = raw.dropFirst(6).trimmingCharacters(in: .whitespaces)
+    guard let slash = rest.firstIndex(of: "/") else { return nil }
+    let rangePart = rest[..<slash].trimmingCharacters(in: .whitespaces)
+    let totalPart = rest[rest.index(after: slash)...].trimmingCharacters(in: .whitespaces)
+    guard let dash = rangePart.firstIndex(of: "-") else { return nil }
+    guard let start = Int64(rangePart[..<dash].trimmingCharacters(in: .whitespaces)),
+      let end = Int64(rangePart[rangePart.index(after: dash)...].trimmingCharacters(in: .whitespaces)),
+      start >= 0, end >= start
+    else { return nil }
+    let total: Int64
+    if totalPart == "*" {
+      total = -1
+    } else if let parsedTotal = Int64(totalPart) {
+      total = parsedTotal
+    } else {
+      return nil
+    }
+    return (start, end, total)
   }
 
   /// 检查目标卷的可用磁盘空间是否满足需求。
@@ -3072,24 +3196,35 @@ private final class ActiveChunkTransfer {
   let context: MultipartSessionContext
   let chunk: ChunkRecord
   let dataTask: URLSessionDataTask
+  let requestedStart: Int64
   var httpStatusCode: Int = 0
   var remoteChanged: Bool = false
+  var rangeNotSupported: Bool = false
   var stoppedIntentionally: Bool = false
   var writeError: String?
 
   /// 创建单分片传输对象。
   ///
   /// Creates an [ActiveChunkTransfer].
+  ///
+  /// - Parameters:
+  ///   - taskId: 所属任务 ID / Parent task identifier.
+  ///   - context: 所属分片协调上下文 / Owning [MultipartSessionContext].
+  ///   - chunk: 目标分片状态记录 / Target [ChunkRecord].
+  ///   - dataTask: 底层会话数据任务 / Underlying `URLSessionDataTask`.
+  ///   - requestedStart: 本次 Range 请求的期望起始偏移 / Expected start byte offset requested.
   init(
     taskId: String,
     context: MultipartSessionContext,
     chunk: ChunkRecord,
-    dataTask: URLSessionDataTask
+    dataTask: URLSessionDataTask,
+    requestedStart: Int64
   ) {
     self.taskId = taskId
     self.context = context
     self.chunk = chunk
     self.dataTask = dataTask
+    self.requestedStart = requestedStart
   }
 }
 
@@ -3106,6 +3241,7 @@ private final class MultipartSessionContext {
   let allowResetOnChange: Bool
   let taskThrottle: TokenBucketThrottle?
   var activeChunkTasks: [Int: ActiveChunkTransfer] = [:]
+  var pendingPermitCount: Int = 0
   var totalDownloaded: Int64
   var lastEmitBytes: Int64
   var lastEmitMs: Int64
@@ -3117,6 +3253,17 @@ private final class MultipartSessionContext {
   /// 创建分片会话上下文。
   ///
   /// Creates a [MultipartSessionContext].
+  ///
+  /// - Parameters:
+  ///   - taskId: 任务 ID / Task identifier.
+  ///   - savePath: 目标保存路径 / Final save path.
+  ///   - mp: 生效的分片配置 / Effective [MultipartConfigRecord].
+  ///   - state: 分片元数据状态 / [SidecarMetadata] state.
+  ///   - writer: 线程安全定位写入器 / [PositionalFileWriter] instance.
+  ///   - pendingChunkIndices: 待派发分片索引队列 / Pending chunk indices.
+  ///   - allowResetOnChange: 远端变更时是否允许自动重置 / Whether auto-reset is allowed on remote change.
+  ///   - initialDownloaded: 已下载初始字节数 / Initial downloaded byte count.
+  ///   - taskThrottle: 可选单任务限速器 / Optional per-task throttle.
   init(
     taskId: String,
     savePath: String,
@@ -3166,46 +3313,31 @@ private struct MultipartConfigRecord {
   ///
   /// Creates default multipart configuration (`enabled = true`, `threadsPerTask = 3`).
   init() {
-    self.enabled = true
-    self.threadsPerTask = 3
-    self.minFileSizeBytes = 2 * 1024 * 1024
-    self.minChunkSizeBytes = 512 * 1024
-    self.maxChunkSizeBytes = 0
-    self.probeStrategy = "rangeGet"
-    self.chunkMaxRetries = 3
-    self.retryBaseDelayMs = 500
-    self.retryMaxDelayMs = 5000
-    self.fallbackToSingleStream = true
-    self.validateRangeConsistency = true
-    self.preallocateFile = true
+    self.init(from: nil)
   }
 
   /// 从字典反序列化并钳位分片配置。
   ///
   /// Parses and clamps a [MultipartConfigRecord] from a dictionary.
   ///
-  /// - Parameter map: 原始字典 / Raw dictionary.
+  /// - Parameter map: 原始配置字典 / Raw configuration dictionary.
   init(from map: [String: Any]?) {
-    guard let map = map else {
-      self.init()
-      return
-    }
-    let baseDelay = max(Int64(100), (map["retryBaseDelayMs"] as? NSNumber)?.int64Value ?? 500)
-    let maxDelay = max(baseDelay, (map["retryMaxDelayMs"] as? NSNumber)?.int64Value ?? 5000)
-    self.enabled = map["enabled"] as? Bool ?? true
-    self.threadsPerTask = min(16, max(1, map["threadsPerTask"] as? Int ?? 3))
+    let baseDelay = max(Int64(100), (map?["retryBaseDelayMs"] as? NSNumber)?.int64Value ?? 500)
+    let maxDelay = max(baseDelay, (map?["retryMaxDelayMs"] as? NSNumber)?.int64Value ?? 5000)
+    self.enabled = map?["enabled"] as? Bool ?? true
+    self.threadsPerTask = min(16, max(1, map?["threadsPerTask"] as? Int ?? 3))
     self.minFileSizeBytes = max(
-      0, (map["minFileSizeBytes"] as? NSNumber)?.int64Value ?? (2 * 1024 * 1024))
+      0, (map?["minFileSizeBytes"] as? NSNumber)?.int64Value ?? (2 * 1024 * 1024))
     self.minChunkSizeBytes = max(
-      1, (map["minChunkSizeBytes"] as? NSNumber)?.int64Value ?? (512 * 1024))
-    self.maxChunkSizeBytes = max(0, (map["maxChunkSizeBytes"] as? NSNumber)?.int64Value ?? 0)
-    self.probeStrategy = map["probeStrategy"] as? String ?? "rangeGet"
-    self.chunkMaxRetries = max(0, map["chunkMaxRetries"] as? Int ?? 3)
+      1, (map?["minChunkSizeBytes"] as? NSNumber)?.int64Value ?? (512 * 1024))
+    self.maxChunkSizeBytes = max(0, (map?["maxChunkSizeBytes"] as? NSNumber)?.int64Value ?? 0)
+    self.probeStrategy = map?["probeStrategy"] as? String ?? "rangeGet"
+    self.chunkMaxRetries = max(0, map?["chunkMaxRetries"] as? Int ?? 3)
     self.retryBaseDelayMs = baseDelay
     self.retryMaxDelayMs = maxDelay
-    self.fallbackToSingleStream = map["fallbackToSingleStream"] as? Bool ?? true
-    self.validateRangeConsistency = map["validateRangeConsistency"] as? Bool ?? true
-    self.preallocateFile = map["preallocateFile"] as? Bool ?? true
+    self.fallbackToSingleStream = map?["fallbackToSingleStream"] as? Bool ?? true
+    self.validateRangeConsistency = map?["validateRangeConsistency"] as? Bool ?? true
+    self.preallocateFile = map?["preallocateFile"] as? Bool ?? true
   }
 
   /// 序列化为字典。
