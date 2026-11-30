@@ -139,6 +139,7 @@ class XueHuaNaviteBackgroundDownloaderPlugin :
 
     private val tasks = ConcurrentHashMap<String, TaskRecord>()
     private val activeWorkers = ConcurrentHashMap<String, WorkerControl>()
+    private val exitingWorkers = ConcurrentHashMap<String, WorkerControl>()
     private val executorLock = Any()
     private var workerPool: ExecutorService = Executors.newCachedThreadPool()
     private var controlExecutor: ExecutorService = Executors.newSingleThreadExecutor()
@@ -306,8 +307,9 @@ class XueHuaNaviteBackgroundDownloaderPlugin :
         eventSink = null
         completePendingPermissionResults(false)
         synchronized(queueLock) {
-            val controls = activeWorkers.values.toList()
+            val controls = activeWorkers.values.toList() + exitingWorkers.values.toList()
             activeWorkers.clear()
+            exitingWorkers.clear()
             for (control in controls) {
                 control.cancel()
             }
@@ -776,7 +778,7 @@ class XueHuaNaviteBackgroundDownloaderPlugin :
 
         val now = System.currentTimeMillis()
         val previous = tasks[taskId]
-        activeWorkers.remove(taskId)?.cancel(deletePartial = true)
+        retireWorker(taskId, deletePartial = true)
         if (previous != null && previous.savePath != finalFile.absolutePath) {
             runCatching { File("${previous.savePath}.part").delete() }
             deleteSidecarFiles(previous.savePath)
@@ -894,8 +896,12 @@ class XueHuaNaviteBackgroundDownloaderPlugin :
         val stale = activeWorkers[taskId]
         if (stale != null) {
             stale.cancel()
-            stale.awaitExit(3000L)
-            activeWorkers.remove(taskId, stale)
+            val exited = stale.awaitExit(3000L)
+            if (exited) {
+                activeWorkers.remove(taskId, stale)
+            } else {
+                retireWorker(taskId, deletePartial = false)
+            }
         }
         synchronized(record) {
             if (tasks[taskId] !== record) {
@@ -943,7 +949,7 @@ class XueHuaNaviteBackgroundDownloaderPlugin :
                 record.chunks.clear()
             }
         }
-        activeWorkers.remove(taskId)?.cancel(deletePartial = deletePartialFile)
+        retireWorker(taskId, deletePartial = deletePartialFile)
         if (deletePartialFile) {
             runCatching { File("${record.savePath}.part").delete() }
             deleteSidecarFiles(record.savePath)
@@ -964,7 +970,7 @@ class XueHuaNaviteBackgroundDownloaderPlugin :
      */
     private fun retryInternal(taskId: String): TaskRecord? {
         val record = tasks[taskId] ?: return null
-        activeWorkers.remove(taskId)?.cancel()
+        retireWorker(taskId, deletePartial = false)
         synchronized(record) {
             val partFile = File("${record.savePath}.part")
             if (partFile.exists() && record.allowPause) {
@@ -1003,7 +1009,7 @@ class XueHuaNaviteBackgroundDownloaderPlugin :
      * @return 若任务存在并被移除则返回 `true` / `true` if removed.
      */
     private fun removeTaskInternal(taskId: String, deleteFile: Boolean): Boolean {
-        activeWorkers.remove(taskId)?.cancel(deletePartial = true)
+        retireWorker(taskId, deletePartial = true)
         val removed = tasks.remove(taskId) ?: return false
         runCatching { File("${removed.savePath}.part").delete() }
         deleteSidecarFiles(removed.savePath)
@@ -1020,13 +1026,35 @@ class XueHuaNaviteBackgroundDownloaderPlugin :
      *
      * Schedules queued tasks up to `maxConcurrentTasks` (counted by tasks, not chunks).
      */
+    /**
+     * 将指定任务的活跃工作线程移入退出跟踪表并触发取消，防止旧线程退出前被新线程并发操作同一临时文件。
+     *
+     * Retires an active worker into [exitingWorkers] and triggers cancellation so a new worker
+     * cannot start concurrently on the same `.part` file before the old worker exits.
+     *
+     * @param taskId 任务唯一标识符 / Unique task identifier.
+     * @param deletePartial 旧线程退出时是否需要删除 `.part` 与 `.part.meta` / Whether the exiting worker should delete `.part` and `.part.meta` upon exit.
+     */
+    private fun retireWorker(taskId: String, deletePartial: Boolean) {
+        val active = activeWorkers.remove(taskId)
+        if (active != null) {
+            active.cancel(deletePartial = deletePartial)
+            val previousExiting = exitingWorkers.put(taskId, active)
+            if (previousExiting != null && previousExiting !== active) {
+                previousExiting.cancel(deletePartial = deletePartial)
+            }
+        } else if (deletePartial) {
+            exitingWorkers[taskId]?.cancel(deletePartial = true)
+        }
+    }
+
     internal fun scheduleQueue() {
         synchronized(queueLock) {
             if (isDetached) {
                 updateForegroundServiceState()
                 return
             }
-            val runningCount = activeWorkers.size
+            val runningCount = activeWorkers.size + exitingWorkers.size
             val availableSlots = maxConcurrentTasks - runningCount
             if (availableSlots <= 0) {
                 updateForegroundServiceState()
@@ -1034,7 +1062,11 @@ class XueHuaNaviteBackgroundDownloaderPlugin :
             }
 
             val candidates = tasks.values
-                .filter { synchronized(it) { it.status == "queued" } && !activeWorkers.containsKey(it.taskId) }
+                .filter {
+                    synchronized(it) { it.status == "queued" } &&
+                        !activeWorkers.containsKey(it.taskId) &&
+                        !exitingWorkers.containsKey(it.taskId)
+                }
                 .sortedWith(
                     compareByDescending<TaskRecord> { priorityLevel(it.priority) }
                         .thenBy { it.createdAtMs }
@@ -1178,6 +1210,7 @@ class XueHuaNaviteBackgroundDownloaderPlugin :
             }
         } finally {
             activeWorkers.remove(record.taskId, control)
+            exitingWorkers.remove(record.taskId, control)
             control.markExited()
             if (!isDetached) {
                 scheduleQueue()
@@ -3227,6 +3260,18 @@ class XueHuaNaviteBackgroundDownloaderPlugin :
      * 服务端探测结果模型。
      *
      * Result returned by multipart server probing.
+     *
+     * @property action 探测决定的后续下载动作 / Probe decision determining next execution path.
+     * @property totalBytes 探测到的文件总字节数，未知为 `-1` / Detected total file size in bytes, or `-1` if unknown.
+     * @property eTag 服务端返回的 `ETag` 校验标识 / Server `ETag` validator, if present.
+     * @property lastModified 服务端返回的 `Last-Modified` 校验标识 / Server `Last-Modified` validator, if present.
+     * @property mimeType 服务端返回的 MIME 类型 / Server `Content-Type` MIME type.
+     * @property reusableConnection 当 `rangeGet` 返回 `200 OK` 时可直接复用的连接 / Reusable HTTP connection when `rangeGet` receives `200 OK`.
+     * @property holdsConnectionPermit 复用连接当前是否持有全局连接许可 / Whether [reusableConnection] currently holds a connection pool permit.
+     * @property recoverable 探测失败时错误是否可重试恢复 / Whether a probe failure is recoverable.
+     * @property errorCode 探测失败时的错误码 / Machine-readable error code on probe failure.
+     * @property errorMessage 探测失败时的错误描述 / Diagnostic error message on probe failure.
+     * @property httpStatus 探测返回的 HTTP 状态码 / HTTP status code returned by the probe.
      */
     private data class ProbeResult(
         val action: ProbeAction,
@@ -3246,6 +3291,13 @@ class XueHuaNaviteBackgroundDownloaderPlugin :
      * 单分片执行结果模型。
      *
      * Execution outcome of a single chunk download worker.
+     *
+     * @property completed 该分片是否完整下载 / Whether the chunk completed successfully.
+     * @property remoteChanged 是否检测到远端文件已变更（如 `ETag`/`Last-Modified` 不一致或 412/200） / Whether remote resource change was detected.
+     * @property recoverable 失败时是否可重试 / Whether failure is recoverable.
+     * @property errorCode 失败时的错误码 / Machine-readable error code.
+     * @property errorMessage 失败时的错误描述 / Diagnostic error message.
+     * @property httpStatus 失败时的 HTTP 状态码 / HTTP status code if available.
      */
     private data class ChunkOutcome(
         val completed: Boolean,
@@ -3545,12 +3597,14 @@ class XueHuaNaviteBackgroundDownloaderPlugin :
          * Awaits worker exit up to [timeoutMs] milliseconds.
          *
          * @param timeoutMs 最大等待毫秒数 / Maximum wait duration in milliseconds.
+         * @return 在超时前退出返回 `true`，超时或被中断返回 `false` / `true` if exited before timeout, `false` otherwise.
          */
-        fun awaitExit(timeoutMs: Long) {
-            try {
+        fun awaitExit(timeoutMs: Long): Boolean {
+            return try {
                 exitLatch.await(timeoutMs, TimeUnit.MILLISECONDS)
             } catch (_: InterruptedException) {
                 Thread.currentThread().interrupt()
+                false
             }
         }
 
@@ -3568,6 +3622,12 @@ class XueHuaNaviteBackgroundDownloaderPlugin :
      * 单次任务下载尝试结果。
      *
      * Outcome of a single task-level download attempt.
+     *
+     * @property completed 本次尝试是否成功完成下载 / Whether the attempt finished downloading.
+     * @property recoverable 失败时是否允许继续重试 / Whether the failure is recoverable via retry.
+     * @property errorCode 失败错误码 / Machine-readable error code.
+     * @property errorMessage 失败诊断信息 / Diagnostic error message.
+     * @property httpStatus 远端返回的 HTTP 状态码 / Optional HTTP status code.
      */
     private data class AttemptOutcome(
         val completed: Boolean,
@@ -3581,6 +3641,19 @@ class XueHuaNaviteBackgroundDownloaderPlugin :
      * 原生分片下载配置记录（含边界钳位）。
      *
      * Native multipart download configuration record with boundary clamping.
+     *
+     * @property enabled 是否启用分片下载 / Whether multipart download is enabled.
+     * @property threadsPerTask 单任务并发分片线程数（1..16） / Concurrent chunk threads per task (1..16).
+     * @property minFileSizeBytes 启用分片的最小文件字节数 / Minimum file size in bytes to trigger multipart.
+     * @property minChunkSizeBytes 单分片最小字节数 / Minimum size per chunk in bytes.
+     * @property maxChunkSizeBytes 单分片最大字节数（0 表示均分） / Maximum size per chunk in bytes (`0` for even split).
+     * @property probeStrategy Range 探测策略字符串 / Server range probe strategy wire value.
+     * @property chunkMaxRetries 单分片最大重试次数 / Maximum retries per chunk.
+     * @property retryBaseDelayMs 分片退避重试基准延迟（毫秒） / Base backoff delay in milliseconds.
+     * @property retryMaxDelayMs 分片退避重试最大延迟（毫秒） / Maximum backoff delay in milliseconds.
+     * @property fallbackToSingleStream 不支持分片时是否降级单流 / Whether to fall back to single-stream download.
+     * @property validateRangeConsistency 是否校验 `If-Range`/`ETag` 一致性 / Whether to validate range consistency.
+     * @property preallocateFile 是否预分配 `.part` 文件 / Whether to preallocate `.part` file.
      */
     internal data class MultipartConfigRecord(
         val enabled: Boolean = true,
@@ -3681,6 +3754,13 @@ class XueHuaNaviteBackgroundDownloaderPlugin :
      * 单个下载分片的运行时与持久化状态记录。
      *
      * Runtime and persisted state record for an individual download chunk.
+     *
+     * @property index 从 0 开始的分片序号 / Zero-based chunk index.
+     * @property startByte 分片起始字节偏移（含） / Inclusive start byte offset.
+     * @property endByte 分片结束字节偏移（含） / Inclusive end byte offset.
+     * @property downloadedBytes 已写入磁盘的字节数 / Number of bytes written to disk.
+     * @property status 当前分片生命周期状态 / Current chunk lifecycle status.
+     * @property retryCount 已执行的重试次数 / Number of retries attempted.
      */
     internal data class ChunkRecord(
         val index: Int,
@@ -3754,6 +3834,13 @@ class XueHuaNaviteBackgroundDownloaderPlugin :
      * `.part.meta` Sidecar 分片元数据持久化结构。
      *
      * Sidecar `.part.meta` structure storing chunk ranges and checkpoints for safe resumption.
+     *
+     * @property version 元数据格式版本号 / Metadata schema version.
+     * @property url 关联的下载 URL / Associated download URL.
+     * @property totalBytes 文件总字节数 / Total file size in bytes.
+     * @property eTag 服务端 `ETag` 校验标识 / Server `ETag` validator.
+     * @property lastModified 服务端 `Last-Modified` 校验标识 / Server `Last-Modified` validator.
+     * @property chunks 有序分片区间与断点列表 / Ordered list of chunk ranges and checkpoints.
      */
     private data class SidecarMetadata(
         val version: Int,
@@ -3835,6 +3922,13 @@ class XueHuaNaviteBackgroundDownloaderPlugin :
      * 单任务系统通知配置记录。
      *
      * Per-task system notification configuration record.
+     *
+     * @property enabled 是否为该任务展示系统通知 / Whether system notifications are enabled for this task.
+     * @property title 自定义通知标题 / Optional custom notification title.
+     * @property runningBody 下载中通知正文模板 / Optional running notification body template.
+     * @property completedBody 完成通知正文 / Optional completion notification body.
+     * @property failedBody 失败通知正文 / Optional failure notification body.
+     * @property showProgress 是否展示确定进度条 / Whether to show a determinate progress bar.
      */
     private data class NotificationConfigRecord(
         val enabled: Boolean,
@@ -3844,7 +3938,13 @@ class XueHuaNaviteBackgroundDownloaderPlugin :
         val failedBody: String?,
         val showProgress: Boolean
     ) {
-        /** 序列化为平台通道映射 / Serializes into a platform channel map. */
+        /**
+         * 序列化为平台通道映射。
+         *
+         * Serializes this notification config into a platform channel map.
+         *
+         * @return 平台通道键值映射 / Platform channel key-value map.
+         */
         fun toMap(): Map<String, Any?> = mapOf(
             "enabled" to enabled,
             "title" to title,
@@ -3854,7 +3954,13 @@ class XueHuaNaviteBackgroundDownloaderPlugin :
             "showProgress" to showProgress
         )
 
-        /** 序列化为 JSON 对象 / Serializes into a [JSONObject]. */
+        /**
+         * 序列化为 JSON 对象。
+         *
+         * Serializes this notification config into a [JSONObject].
+         *
+         * @return 序列化后的 JSON 对象 / Serialized [JSONObject].
+         */
         fun toJson(): JSONObject = JSONObject().apply {
             put("enabled", enabled)
             put("title", title)
@@ -3865,7 +3971,14 @@ class XueHuaNaviteBackgroundDownloaderPlugin :
         }
 
         companion object {
-            /** 从 JSON 对象反序列化 / Deserializes from a [JSONObject]. */
+            /**
+             * 从 JSON 对象反序列化通知配置。
+             *
+             * Deserializes a [NotificationConfigRecord] from a [JSONObject].
+             *
+             * @param obj 源 JSON 对象，可为空 / Source [JSONObject], or `null` for defaults.
+             * @return 解析后的通知配置 / Parsed [NotificationConfigRecord].
+             */
             fun fromJson(obj: JSONObject?): NotificationConfigRecord {
                 if (obj == null) {
                     return NotificationConfigRecord(true, null, null, null, null, true)
@@ -3886,6 +3999,11 @@ class XueHuaNaviteBackgroundDownloaderPlugin :
      * 结构化下载错误记录。
      *
      * Structured download error record.
+     *
+     * @property code 机器可读错误码 / Machine-readable error code.
+     * @property message 人类可读错误详情 / Human-readable diagnostic error message.
+     * @property httpStatusCode 可选的 HTTP 状态码 / Optional HTTP status code.
+     * @property isRecoverable 是否可通过重试或续传恢复 / Whether the error is recoverable.
      */
     private data class ErrorRecord(
         val code: String,
@@ -3893,7 +4011,13 @@ class XueHuaNaviteBackgroundDownloaderPlugin :
         val httpStatusCode: Int?,
         val isRecoverable: Boolean
     ) {
-        /** 序列化为平台通道映射 / Serializes into a platform channel map. */
+        /**
+         * 序列化为平台通道映射。
+         *
+         * Serializes this error record into a platform channel map.
+         *
+         * @return 平台通道键值映射 / Platform channel key-value map.
+         */
         fun toMap(): Map<String, Any?> = mapOf(
             "code" to code,
             "message" to message,
@@ -3901,7 +4025,13 @@ class XueHuaNaviteBackgroundDownloaderPlugin :
             "isRecoverable" to isRecoverable
         )
 
-        /** 序列化为 JSON 对象 / Serializes into a [JSONObject]. */
+        /**
+         * 序列化为 JSON 对象。
+         *
+         * Serializes this error record into a [JSONObject].
+         *
+         * @return 序列化后的 JSON 对象 / Serialized [JSONObject].
+         */
         fun toJson(): JSONObject = JSONObject().apply {
             put("code", code)
             put("message", message)
@@ -3910,7 +4040,14 @@ class XueHuaNaviteBackgroundDownloaderPlugin :
         }
 
         companion object {
-            /** 从 JSON 对象反序列化 / Deserializes from a [JSONObject]. */
+            /**
+             * 从 JSON 对象反序列化错误记录。
+             *
+             * Deserializes an [ErrorRecord] from a [JSONObject].
+             *
+             * @param obj 源 JSON 对象，可为空 / Source [JSONObject], or `null`.
+             * @return 解析后的错误记录，为空时返回 `null` / Parsed [ErrorRecord], or `null` if absent.
+             */
             fun fromJson(obj: JSONObject?): ErrorRecord? {
                 if (obj == null) return null
                 return ErrorRecord(
@@ -3927,6 +4064,49 @@ class XueHuaNaviteBackgroundDownloaderPlugin :
      * 完整下载任务的内存与持久化记录。
      *
      * Full in-memory and persisted record of a download task.
+     *
+     * @property taskId 任务唯一标识符 / Unique task identifier.
+     * @property url 远程下载地址 / Remote source URL.
+     * @property saveDirectory 解析后的保存目录 / Resolved save directory.
+     * @property fileName 解析后的目标文件名 / Resolved destination file name.
+     * @property savePath 完整目标文件路径 / Full destination file path.
+     * @property status 当前任务生命周期状态 / Current lifecycle status string.
+     * @property group 任务逻辑分组名 / Logical group name.
+     * @property priority 队列调度优先级 / Queue scheduling priority.
+     * @property conflictResolution 文件冲突解决策略 / File conflict resolution policy.
+     * @property method HTTP 请求方法 / HTTP request method.
+     * @property postBody 可选 POST 请求体 / Optional POST body payload.
+     * @property downloadedBytes 已写入磁盘的总字节数 / Total bytes written to disk.
+     * @property totalBytes 预期总字节数，未知为 `-1` / Expected total file size in bytes, or `-1` if unknown.
+     * @property progress 归一化下载进度 / Normalized download progress.
+     * @property bytesPerSecond 平滑下载速率（字节/秒） / Smoothed download speed in bytes per second.
+     * @property estimatedRemainingMs 预估剩余耗时（毫秒） / Estimated remaining time in milliseconds.
+     * @property retryCount 已执行的重试次数 / Number of retries attempted.
+     * @property maxRetries 最大自动重试次数 / Maximum automatic retries.
+     * @property supportsResume 是否支持断点续传 / Whether resume is supported.
+     * @property allowPause 是否允许暂停 / Whether pausing is allowed.
+     * @property requiresUnmeteredNetwork 是否要求非计费网络 / Whether unmetered network is required.
+     * @property expectedChecksum 可选预期校验和 / Optional expected checksum.
+     * @property checksumAlgorithm 校验和算法 / Checksum algorithm.
+     * @property computedChecksum 实际计算得到的校验和 / Actual computed checksum.
+     * @property mimeType 服务端报告的 MIME 类型 / Server-reported MIME type.
+     * @property eTag 服务端 `ETag` 标识 / Server `ETag` validator.
+     * @property lastModified 服务端 `Last-Modified` 标识 / Server `Last-Modified` validator.
+     * @property error 失败错误记录 / Structured error details when failed.
+     * @property createdAtMs 创建时间戳（毫秒） / Creation epoch timestamp in milliseconds.
+     * @property updatedAtMs 最近更新时间戳（毫秒） / Last update epoch timestamp in milliseconds.
+     * @property completedAtMs 完成时间戳（毫秒） / Completion epoch timestamp in milliseconds.
+     * @property headers 自定义 HTTP 请求头 / Custom HTTP headers.
+     * @property metadata 自定义元数据映射 / Custom persisted metadata.
+     * @property notificationConfig 单任务系统通知配置 / Per-task notification configuration.
+     * @property multipartConfig 可选单任务分片下载覆写配置 / Optional per-task multipart configuration override.
+     * @property maxBytesPerSecond 可选单任务限速（字节/秒） / Optional per-task bandwidth limit.
+     * @property retryBaseDelayMs 可选单任务重试基准延迟（毫秒） / Optional per-task retry base delay.
+     * @property expectedFileSize 可选预期文件总字节数 / Optional expected total file size.
+     * @property isMultipart 当前是否采用分片并发下载 / Whether multipart mode is active.
+     * @property chunkCount 分片总数 / Total number of chunks.
+     * @property activeChunkCount 当前活跃分片数 / Number of actively downloading chunks.
+     * @property chunks 各分片状态与进度快照列表 / Mutable list of chunk records.
      */
     private data class TaskRecord(
         val taskId: String,

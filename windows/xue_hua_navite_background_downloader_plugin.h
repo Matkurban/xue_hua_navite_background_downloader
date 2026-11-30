@@ -346,43 +346,89 @@ class XueHuaNaviteBackgroundDownloaderPlugin : public flutter::Plugin {
     DWORD info_flags = 0;
   };
 
-  /** @brief 在持锁状态下创建或重置下载任务并清理旧临时文件 / Creates or resets a download task under state_mutex_. */
+  /**
+   * @brief 在持锁状态下创建或重置下载任务并清理旧临时文件 / Creates or resets a download task under state_mutex_.
+   * @param args 平台通道传入的请求参数映射 / Request arguments map from platform channel.
+   * @param controls_to_cancel 输出参数，收集需在锁外取消的旧工作控制对象 / Output list of stale controls to cancel outside the lock.
+   * @return 创建或重置后的任务快照 / Newly created or reset TaskRecord snapshot.
+   */
   TaskRecord CreateOrResetTaskLocked(
       const flutter::EncodableMap& args,
       std::vector<std::shared_ptr<WorkerControl>>* controls_to_cancel);
-  /** @brief 在持锁状态下暂停指定任务 / Pauses a task under state_mutex_. */
+  /**
+   * @brief 在持锁状态下暂停指定任务 / Pauses a task under state_mutex_.
+   * @param task_id 目标任务唯一标识符 / Target task identifier.
+   * @param controls_to_cancel 输出参数，收集需在锁外取消的工作控制对象 / Output list of controls to cancel outside the lock.
+   * @return 任务指针，不存在时返回 nullptr / Pointer to the updated TaskRecord, or nullptr if not found.
+   */
   TaskRecord* PauseLocked(
       const std::string& task_id,
       std::vector<std::shared_ptr<WorkerControl>>* controls_to_cancel);
-  /** @brief 在持锁状态下恢复已暂停或失败的任务 / Resumes a paused or failed task under state_mutex_. */
+  /**
+   * @brief 在持锁状态下恢复已暂停或失败的任务 / Resumes a paused or failed task under state_mutex_.
+   * @param task_id 目标任务唯一标识符 / Target task identifier.
+   * @return 任务指针，不存在时返回 nullptr / Pointer to the updated TaskRecord, or nullptr if not found.
+   */
   TaskRecord* ResumeLocked(const std::string& task_id);
-  /** @brief 在持锁状态下取消任务并按需删除临时文件 / Cancels a task under state_mutex_. */
+  /**
+   * @brief 在持锁状态下取消任务并按需删除临时文件 / Cancels a task under state_mutex_.
+   * @param task_id 目标任务唯一标识符 / Target task identifier.
+   * @param delete_partial 是否删除 `.part` 与 `.part.meta` 临时文件 / Whether to delete `.part` and `.part.meta` files.
+   * @param controls_to_cancel 输出参数，收集需在锁外取消的工作控制对象 / Output list of controls to cancel outside the lock.
+   * @return 任务指针，不存在时返回 nullptr / Pointer to the updated TaskRecord, or nullptr if not found.
+   */
   TaskRecord* CancelLocked(
       const std::string& task_id, bool delete_partial,
       std::vector<std::shared_ptr<WorkerControl>>* controls_to_cancel);
-  /** @brief 在持锁状态下重试任务 / Retries a task under state_mutex_. */
+  /**
+   * @brief 在持锁状态下重试任务 / Retries a task under state_mutex_.
+   * @param task_id 目标任务唯一标识符 / Target task identifier.
+   * @param controls_to_cancel 输出参数，收集需在锁外取消的旧工作控制对象 / Output list of controls to cancel outside the lock.
+   * @return 任务指针，不存在时返回 nullptr / Pointer to the updated TaskRecord, or nullptr if not found.
+   */
   TaskRecord* RetryLocked(
       const std::string& task_id,
       std::vector<std::shared_ptr<WorkerControl>>* controls_to_cancel);
-  /** @brief 在持锁状态下移除任务记录并按需删除文件 / Removes a task record under state_mutex_. */
+  /**
+   * @brief 在持锁状态下移除任务记录并按需删除文件 / Removes a task record under state_mutex_.
+   * @param task_id 目标任务唯一标识符 / Target task identifier.
+   * @param delete_file 是否同时删除最终目标文件 / Whether to also delete the final downloaded file.
+   * @param controls_to_cancel 输出参数，收集需在锁外取消的旧工作控制对象 / Output list of controls to cancel outside the lock.
+   * @return 移除成功返回 true，任务不存在返回 false / True if removed, false if not found.
+   */
   bool RemoveTaskLocked(
       const std::string& task_id, bool delete_file,
       std::vector<std::shared_ptr<WorkerControl>>* controls_to_cancel);
 
-  /** @brief 从磁盘同步 .part 与 .part.meta 进度至任务记录 / Syncs downloaded bytes and chunks from disk. */
+  /**
+   * @brief 从磁盘同步 .part 与 .part.meta 进度至任务记录 / Syncs downloaded bytes and chunks from disk.
+   * @param rec 待同步的任务记录指针 / Pointer to the TaskRecord to synchronize.
+   */
   void SyncDownloadedBytesFromDiskLocked(TaskRecord* rec);
   /** @brief 按优先级调度排队中的任务直至并发上限 / Schedules queued tasks by priority up to concurrency limit. */
   void ScheduleQueueLocked();
   /** @brief 回收并 join 已退出的后台工作线程 / Joins and reaps finished worker threads. */
   void ReapFinishedWorkersLocked();
-  /** @brief 从活跃控制表中安全移除指定工作控制对象 / Removes active WorkerControl if it matches. */
+  /**
+   * @brief 从活跃控制表中安全移除指定工作控制对象 / Removes active WorkerControl if it matches.
+   * @param task_id 目标任务唯一标识符 / Target task identifier.
+   * @param control 当前工作线程持有的控制对象 / WorkerControl owned by the exiting worker.
+   */
   void EraseActiveControlLocked(const std::string& task_id,
                                 const std::shared_ptr<WorkerControl>& control);
-  /** @brief 执行单任务的探测、分片/单流下载、重试、校验与原子落盘 / Executes probe, multipart/single download, retries, checksum, and commit. */
+  /**
+   * @brief 执行单任务的探测、分片/单流下载、重试、校验与原子落盘 / Executes probe, multipart/single download, retries, checksum, and commit.
+   * @param task_id 目标任务唯一标识符 / Target task identifier.
+   * @param control 任务停止与句柄控制对象 / Stop and handle control object for this task.
+   * @param finished_flag 线程退出时置为 true 的完成标志 / Atomic completion flag set to true upon thread exit.
+   */
   void RunDownloadWorker(std::string task_id,
                          std::shared_ptr<WorkerControl> control,
                          std::shared_ptr<std::atomic<bool>> finished_flag);
-  /** @brief 将任务快照投递到平台线程事件通道 / Dispatches task snapshot to Flutter EventChannel on platform thread. */
+  /**
+   * @brief 将任务快照投递到平台线程事件通道 / Dispatches task snapshot to Flutter EventChannel on platform thread.
+   * @param record 待推送的任务快照 / TaskRecord snapshot to emit.
+   */
   void EmitTaskUpdate(const TaskRecord& record);
   /** @brief 创建用于跨线程事件派发的隐藏消息窗口 / Creates hidden message-only window for platform-thread dispatch. */
   void StartEventDispatcher();
@@ -392,14 +438,28 @@ class XueHuaNaviteBackgroundDownloaderPlugin : public flutter::Plugin {
   void FlushTaskUpdates();
   /** @brief 在平台线程刷新所有待发系统通知 / Flushes queued tray notifications on platform thread. */
   void FlushNotifications();
-  /** @brief 清理托盘通知图标并取消定时器 / Removes tray icon and kills cleanup timer. */
+  /**
+   * @brief 清理托盘通知图标并取消定时器 / Removes tray icon and kills cleanup timer.
+   * @param hwnd 关联的隐藏消息窗口句柄 / Associated hidden message-only window handle.
+   */
   void CleanupTrayIcon(HWND hwnd);
-  /** @brief 隐藏消息窗口过程函数 / Window procedure for hidden event-dispatch window. */
+  /**
+   * @brief 隐藏消息窗口过程函数 / Window procedure for hidden event-dispatch window.
+   * @param hwnd 窗口句柄 / Window handle.
+   * @param message Windows 消息标识 / Windows message identifier.
+   * @param wparam 消息附加参数 WPARAM / Additional message parameter WPARAM.
+   * @param lparam 消息附加参数 LPARAM / Additional message parameter LPARAM.
+   * @return 消息处理结果 / Message processing result.
+   */
   static LRESULT CALLBACK EventDispatcherWndProc(HWND hwnd,
                                                  UINT message,
                                                  WPARAM wparam,
                                                  LPARAM lparam);
-  /** @brief 构造并投递完成/失败系统通知 / Enqueues completion or failure tray notification. */
+  /**
+   * @brief 构造并投递完成/失败系统通知 / Enqueues completion or failure tray notification.
+   * @param record 触发通知的任务快照 / TaskRecord snapshot triggering the notification.
+   * @param notifications_enabled 全局通知开关状态 / Global notifications master switch.
+   */
   void ShowSystemNotification(const TaskRecord& record,
                               bool notifications_enabled);
 
@@ -407,9 +467,15 @@ class XueHuaNaviteBackgroundDownloaderPlugin : public flutter::Plugin {
   void PersistTasksLocked();
   /** @brief 启动时从 TSV 文件恢复任务列表 / Loads persisted tasks from TSV file on startup. */
   void LoadPersistedTasksLocked();
-  /** @brief 返回持久化 TSV 文件完整路径 / Returns full path to the persistence TSV file. */
+  /**
+   * @brief 返回持久化 TSV 文件完整路径 / Returns full path to the persistence TSV file.
+   * @return TSV 持久化文件绝对路径 / Absolute path to the persistence TSV file.
+   */
   std::string GetPersistenceFilePath() const;
-  /** @brief 返回 Windows 默认下载目录并确保存在 / Returns and ensures default Windows download directory. */
+  /**
+   * @brief 返回 Windows 默认下载目录并确保存在 / Returns and ensures default Windows download directory.
+   * @return 默认下载目录绝对路径 / Absolute path to the default download directory.
+   */
   std::string GetDefaultDownloadDirectory() const;
 
   mutable std::mutex state_mutex_;

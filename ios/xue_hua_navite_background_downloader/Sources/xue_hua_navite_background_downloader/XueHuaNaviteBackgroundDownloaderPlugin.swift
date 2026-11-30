@@ -74,6 +74,7 @@ public final class XueHuaNaviteBackgroundDownloaderPlugin: NSObject,
   private var tasks: [String: TaskRecord] = [:]
   private var activeTaskIds: Set<String> = []
   private var taskGenerations: [String: UInt64] = [:]
+  private var canceledDeletePartialTaskIds: Set<String> = []
   private var activeSingleSessions: [Int: ActiveTransfer] = [:]
   private var taskIdToSingleSessionId: [String: Int] = [:]
   private var activeProbes: [Int: ActiveProbeTransfer] = [:]
@@ -588,6 +589,7 @@ public final class XueHuaNaviteBackgroundDownloaderPlugin: NSObject,
 
     let previousSavePath = tasks[taskId]?.savePath
     stopActiveTransfersLocked(taskId: taskId, flushMeta: false)
+    canceledDeletePartialTaskIds.remove(taskId)
 
     let rawDir = (args["saveDirectory"] as? String)?.trimmingCharacters(
       in: .whitespacesAndNewlines
@@ -756,6 +758,7 @@ public final class XueHuaNaviteBackgroundDownloaderPlugin: NSObject,
     stopActiveTransfersLocked(taskId: taskId, flushMeta: !deletePartialFile)
 
     if deletePartialFile {
+      canceledDeletePartialTaskIds.insert(taskId)
       try? FileManager.default.removeItem(atPath: record.savePath + ".part")
       Self.deleteSidecarFiles(savePath: record.savePath)
       record.downloadedBytes = 0
@@ -784,6 +787,7 @@ public final class XueHuaNaviteBackgroundDownloaderPlugin: NSObject,
   private func retryLocked(taskId: String) -> TaskRecord? {
     guard let record = tasks[taskId] else { return nil }
     stopActiveTransfersLocked(taskId: taskId, flushMeta: true)
+    canceledDeletePartialTaskIds.remove(taskId)
 
     let partPath = record.savePath + ".part"
     if record.allowPause && FileManager.default.fileExists(atPath: partPath) {
@@ -822,6 +826,7 @@ public final class XueHuaNaviteBackgroundDownloaderPlugin: NSObject,
   /// - Returns: 移除成功返回 `true` / `true` if removed.
   private func removeTaskLocked(taskId: String, deleteFile: Bool) -> Bool {
     stopActiveTransfersLocked(taskId: taskId, flushMeta: false)
+    canceledDeletePartialTaskIds.insert(taskId)
     guard let removed = tasks.removeValue(forKey: taskId) else { return false }
     try? FileManager.default.removeItem(atPath: removed.savePath + ".part")
     Self.deleteSidecarFiles(savePath: removed.savePath)
@@ -2134,7 +2139,7 @@ public final class XueHuaNaviteBackgroundDownloaderPlugin: NSObject,
     var retryable = true
     var errCode = "network_error"
     var errMsg = error?.localizedDescription ?? "Chunk \(ct.chunk.index) failed"
-    var httpStatus: Int? = ct.httpStatusCode > 0 ? ct.httpStatusCode : nil
+    let httpStatus: Int? = ct.httpStatusCode > 0 ? ct.httpStatusCode : nil
 
     if let writeErr = ct.writeError {
       retryable = false
@@ -2353,6 +2358,9 @@ public final class XueHuaNaviteBackgroundDownloaderPlugin: NSObject,
           current.status == "running",
           self.taskGenerations[taskId] == generation
         else {
+          if self.canceledDeletePartialTaskIds.remove(taskId) != nil || self.tasks[taskId] == nil {
+            try? FileManager.default.removeItem(at: destURL)
+          }
           self.activeTaskIds.remove(taskId)
           self.scheduleQueueLocked()
           return

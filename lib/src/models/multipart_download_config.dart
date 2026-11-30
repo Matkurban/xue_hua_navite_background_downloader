@@ -99,6 +99,18 @@ class MultipartDownloadConfig {
   ///
   /// Returns a copy of this configuration with the specified fields overridden.
   ///
+  /// - [enabled]：可选，是否启用分片下载。/ Optional override for enabling multipart download.
+  /// - [threadsPerTask]：可选，单任务分片并发线程数。/ Optional override for concurrent chunk threads per task.
+  /// - [minFileSizeBytes]：可选，触发分片下载的最小文件字节阈值。/ Optional override for minimum file size threshold.
+  /// - [minChunkSizeBytes]：可选，单个分片的最小字节数。/ Optional override for minimum chunk size.
+  /// - [maxChunkSizeBytes]：可选，单个分片的最大字节数。/ Optional override for maximum chunk size.
+  /// - [probeStrategy]：可选，服务端 Range 能力探测策略。/ Optional override for server range probe strategy.
+  /// - [chunkMaxRetries]：可选，单个分片最大重试次数。/ Optional override for max retries per chunk.
+  /// - [retryBaseDelayMs]：可选，分片重试基准延迟（毫秒）。/ Optional override for retry base delay in ms.
+  /// - [retryMaxDelayMs]：可选，分片重试最大延迟上限（毫秒）。/ Optional override for retry max delay in ms.
+  /// - [fallbackToSingleStream]：可选，不支持 Range 时是否自动降级单流。/ Optional override for single-stream fallback.
+  /// - [validateRangeConsistency]：可选，是否校验 `If-Range`/`ETag`/`Last-Modified` 一致性。/ Optional override for range consistency validation.
+  /// - [preallocateFile]：可选，是否预分配 `.part` 文件。/ Optional override for `.part` file preallocation.
   /// 返回 / Returns: 新的 [MultipartDownloadConfig] 实例。/ A new [MultipartDownloadConfig] instance.
   MultipartDownloadConfig copyWith({
     bool? enabled,
@@ -183,6 +195,12 @@ class MultipartDownloadConfig {
     );
   }
 
+  /// 比较两个 [MultipartDownloadConfig] 实例的字段值是否完全相等。
+  ///
+  /// Compares two [MultipartDownloadConfig] instances for value equality.
+  ///
+  /// - [other]：待比较的目标对象。/ The object to compare against.
+  /// 返回 / Returns: 所有字段相等时返回 `true`。/ `true` if all fields match.
   @override
   bool operator ==(Object other) {
     if (identical(this, other)) return true;
@@ -201,6 +219,9 @@ class MultipartDownloadConfig {
         other.preallocateFile == preallocateFile;
   }
 
+  /// 计算与 [operator ==] 一致的哈希值。
+  ///
+  /// Computes a hash code consistent with [operator ==].
   @override
   int get hashCode => Object.hash(
     enabled,
@@ -217,6 +238,9 @@ class MultipartDownloadConfig {
     preallocateFile,
   );
 
+  /// 返回便于调试与日志输出的字符串表示。
+  ///
+  /// Returns a debug-friendly string representation of this configuration.
   @override
   String toString() =>
       'MultipartDownloadConfig(enabled: $enabled, threadsPerTask: $threadsPerTask, '

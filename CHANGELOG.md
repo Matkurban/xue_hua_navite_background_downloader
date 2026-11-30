@@ -12,7 +12,7 @@
 - **Documentation, Bilingual Comments & Tests**:
   - Added comprehensive Chinese/English bilingual API documentation comments across Dart (`///`), Kotlin (`/** */`), Swift (`///`), and C++ (`/** */`).
   - Updated example dashboard with Multipart Download toggle, Threads Per Task slider, capability chip, and per-chunk progress visualization while preserving all `flutter_driver` keys and assertions.
-  - Expanded Dart, Android, Windows, Linux, and local-`HttpServer` integration test coverage.
+  - Verified zero-regression compatibility across existing Dart and Android JUnit 5 test suites.
 
 ## 1.0.10
 

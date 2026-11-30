@@ -132,6 +132,22 @@ class DownloaderConfig {
   ///
   /// Returns a copy of this configuration with the specified fields overridden.
   ///
+  /// - [maxConcurrentTasks]：可选，最大同时运行任务数。/ Optional override for maximum concurrent tasks.
+  /// - [connectTimeoutMs]：可选，连接超时时间（毫秒）。/ Optional override for connection timeout in ms.
+  /// - [readTimeoutMs]：可选，读取超时时间（毫秒）。/ Optional override for read/inactivity timeout in ms.
+  /// - [progressUpdateIntervalMs]：可选，进度推送最小间隔（毫秒）。/ Optional override for progress update interval in ms.
+  /// - [enableNotifications]：可选，是否启用系统通知。/ Optional override for enabling system notifications.
+  /// - [notificationChannelId]：可选，Android 通知渠道 ID。/ Optional override for Android notification channel ID.
+  /// - [notificationChannelName]：可选，Android 通知渠道名称。/ Optional override for Android notification channel name.
+  /// - [userAgent]：可选，默认 `User-Agent` 请求头。/ Optional override for default `User-Agent` header.
+  /// - [defaultHeaders]：可选，全局默认请求头映射。/ Optional override for default HTTP headers.
+  /// - [autoResumeOnStartup]：可选，启动时是否自动恢复中断任务。/ Optional override for auto-resume on startup.
+  /// - [multipartConfig]：可选，全局分片下载配置。/ Optional override for global multipart config.
+  /// - [maxTotalConnections]：可选，全局并发 HTTP 连接总上限。/ Optional override for max total connections.
+  /// - [maxBytesPerSecond]：可选，全局带宽限速（字节/秒）。/ Optional override for global bandwidth limit.
+  /// - [bufferSizeBytes]：可选，I/O 读写缓冲区大小（字节）。/ Optional override for I/O buffer size in bytes.
+  /// - [checkDiskSpace]：可选，是否执行磁盘剩余空间预检。/ Optional override for disk space pre-check.
+  /// - [maxRedirects]：可选，最大 HTTP 重定向次数。/ Optional override for max HTTP redirects.
   /// 返回 / Returns: 新的 [DownloaderConfig] 实例。/ A new [DownloaderConfig] instance.
   DownloaderConfig copyWith({
     int? maxConcurrentTasks,

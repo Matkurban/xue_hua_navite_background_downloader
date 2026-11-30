@@ -75,6 +75,12 @@ class DownloadChunk {
   ///
   /// Returns a copy of this [DownloadChunk] with selectively overridden fields.
   ///
+  /// - [index]：可选，分片序号。/ Optional override for zero-based chunk index.
+  /// - [startByte]：可选，分片起始字节偏移（含）。/ Optional override for inclusive start byte offset.
+  /// - [endByte]：可选，分片结束字节偏移（含）。/ Optional override for inclusive end byte offset.
+  /// - [downloadedBytes]：可选，已下载字节数。/ Optional override for downloaded bytes.
+  /// - [status]：可选，分片生命周期状态。/ Optional override for chunk lifecycle status.
+  /// - [retryCount]：可选，分片已重试次数。/ Optional override for retry count.
   /// 返回 / Returns: 新的 [DownloadChunk] 实例。/ A new [DownloadChunk] instance.
   DownloadChunk copyWith({
     int? index,
@@ -125,6 +131,12 @@ class DownloadChunk {
     );
   }
 
+  /// 比较两个 [DownloadChunk] 实例的字段值是否完全相等。
+  ///
+  /// Compares two [DownloadChunk] instances for value equality.
+  ///
+  /// - [other]：待比较的目标对象。/ The object to compare against.
+  /// 返回 / Returns: 所有字段相等时返回 `true`。/ `true` if all fields match.
   @override
   bool operator ==(Object other) {
     if (identical(this, other)) return true;
@@ -137,6 +149,9 @@ class DownloadChunk {
         other.retryCount == retryCount;
   }
 
+  /// 计算与 [operator ==] 一致的哈希值。
+  ///
+  /// Computes a hash code consistent with [operator ==].
   @override
   int get hashCode => Object.hash(
     index,
@@ -147,6 +162,9 @@ class DownloadChunk {
     retryCount,
   );
 
+  /// 返回便于调试与日志输出的字符串表示。
+  ///
+  /// Returns a debug-friendly string representation of this chunk snapshot.
   @override
   String toString() =>
       'DownloadChunk(index: $index, range: $startByte-$endByte, '

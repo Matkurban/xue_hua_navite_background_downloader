@@ -253,6 +253,27 @@ class DownloadRequest {
   ///
   /// Creates a copy of this request with selectively overridden fields.
   ///
+  /// - [url]：可选，远程下载地址。/ Optional override for remote source URL.
+  /// - [saveDirectory]：可选，目标保存目录。/ Optional override for destination directory.
+  /// - [fileName]：可选，目标文件名。/ Optional override for target file name.
+  /// - [taskId]：可选，唯一任务标识符。/ Optional override for task identifier.
+  /// - [group]：可选，任务逻辑分组名。/ Optional override for logical group name.
+  /// - [headers]：可选，自定义 HTTP 请求头。/ Optional override for custom HTTP headers.
+  /// - [method]：可选，HTTP 请求方法。/ Optional override for HTTP method.
+  /// - [postBody]：可选，POST 请求体。/ Optional override for POST body payload.
+  /// - [priority]：可选，调度优先级。/ Optional override for queue priority.
+  /// - [conflictResolution]：可选，文件冲突处理策略。/ Optional override for conflict resolution policy.
+  /// - [requiresUnmeteredNetwork]：可选，是否要求非计费网络。/ Optional override for unmetered network requirement.
+  /// - [allowPause]：可选，是否允许暂停与续传。/ Optional override for pause/resume support.
+  /// - [expectedChecksum]：可选，预期校验和。/ Optional override for expected checksum.
+  /// - [checksumAlgorithm]：可选，校验和算法。/ Optional override for checksum algorithm.
+  /// - [maxRetries]：可选，最大自动重试次数。/ Optional override for max automatic retries.
+  /// - [notificationConfig]：可选，单任务通知配置。/ Optional override for notification config.
+  /// - [metadata]：可选，自定义元数据映射。/ Optional override for task metadata.
+  /// - [multipartConfig]：可选，单任务分片下载覆写配置。/ Optional override for per-task multipart config.
+  /// - [maxBytesPerSecond]：可选，单任务限速（字节/秒）。/ Optional override for per-task bandwidth limit.
+  /// - [retryBaseDelayMs]：可选，单任务重试基准延迟（毫秒）。/ Optional override for per-task retry base delay.
+  /// - [expectedFileSize]：可选，预期文件总字节数。/ Optional override for expected file size in bytes.
   /// 返回 / Returns: 新的 [DownloadRequest] 实例。/ A new [DownloadRequest] instance.
   DownloadRequest copyWith({
     String? url,

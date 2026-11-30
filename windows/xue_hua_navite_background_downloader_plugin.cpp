@@ -2471,6 +2471,37 @@ void XueHuaNaviteBackgroundDownloaderPlugin::RunDownloadWorker(
         DeleteSidecarFiles(snapshot.save_path);
       } else {
         WriteSidecarMetadata(snapshot.save_path, state);
+        TaskRecord paused_snapshot;
+        bool should_emit_paused = false;
+        {
+          std::lock_guard<std::mutex> lock(state_mutex_);
+          auto it = tasks_.find(task_id);
+          if (it != tasks_.end() && it->second.status == "paused") {
+            int64_t sum_downloaded = 0;
+            for (auto& chunk : state.chunks) {
+              if (chunk.status == "running") {
+                chunk.status = "paused";
+              }
+              sum_downloaded += chunk.downloaded_bytes;
+            }
+            it->second.chunks = state.chunks;
+            it->second.chunk_count = static_cast<int>(state.chunks.size());
+            it->second.active_chunk_count = 0;
+            it->second.downloaded_bytes = sum_downloaded;
+            if (it->second.total_bytes > 0) {
+              it->second.progress = std::min(
+                  1.0, static_cast<double>(sum_downloaded) /
+                           static_cast<double>(it->second.total_bytes));
+            }
+            it->second.updated_at_ms = NowMs();
+            PersistTasksLocked();
+            paused_snapshot = it->second;
+            should_emit_paused = true;
+          }
+        }
+        if (should_emit_paused) {
+          EmitTaskUpdate(paused_snapshot);
+        }
       }
       return false;
     }

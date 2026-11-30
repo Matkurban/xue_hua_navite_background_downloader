@@ -579,6 +579,10 @@ bool PwriteAll(int fd, const char* data, size_t len, int64_t offset) {
 
 /**
  * @brief 响应停止标志的可中断短时间片休眠 / Sleeps interruptibly in <=50ms slices.
+ * @param delay_ms 目标休眠时长（毫秒） / Target sleep duration in milliseconds.
+ * @param stop1 主停止标志（如任务取消或暂停） / Primary stop flag (task cancel or pause).
+ * @param stop2 次停止标志（如引擎关闭标志） / Secondary stop flag (engine shutdown).
+ * @param stop3 可选第三停止标志（如远端文件变更中止标志） / Optional third stop flag (e.g., remote change abort).
  */
 void SleepInterruptibly(int64_t delay_ms,
                         const std::atomic<bool>& stop1,
@@ -1175,7 +1179,26 @@ class LinuxDownloaderEngine {
   }
 
  private:
-  /** @brief 同步磁盘进度至任务记录（优先汇总 .part.meta 避免预分配进度虚高） / Syncs progress from disk prioritizing `.part.meta`. */
+  /** @brief 单任务停止与退出清理控制对象 / Per-task worker stop and partial-cleanup control. */
+  struct WorkerStopControl {
+    /** 是否已请求停止 / Whether stop has been requested. */
+    std::atomic<bool> stopped{false};
+    /** 退出时是否删除临时文件与分片元数据 / Whether to delete .part and .part.meta on exit. */
+    std::atomic<bool> delete_partial_on_exit{false};
+  };
+
+  /** @brief 跟踪工作线程及其退出标志 / Tracks a worker thread and its completion flag. */
+  struct WorkerThreadEntry {
+    /** 工作线程对象 / Worker thread instance. */
+    std::thread thread;
+    /** 线程结束标志 / Atomic flag set when thread exits. */
+    std::shared_ptr<std::atomic<bool>> finished;
+  };
+
+  /**
+   * @brief 同步磁盘进度至任务记录（优先汇总 .part.meta 避免预分配进度虚高） / Syncs progress from disk prioritizing `.part.meta`.
+   * @param r 待同步的任务记录指针 / Pointer to the LinuxTaskRecord to synchronize.
+   */
   void SyncDownloadedBytesFromDiskLocked(LinuxTaskRecord* r) {
     if (!r) return;
     fs::path part(r->save_path + ".part");
@@ -1233,7 +1256,11 @@ class LinuxDownloaderEngine {
     }
   }
 
-  /** @brief 在持锁状态下创建或重置下载任务并清理旧临时文件 / Creates or resets a download task under mu_. */
+  /**
+   * @brief 在持锁状态下创建或重置下载任务并清理旧临时文件 / Creates or resets a download task under mu_.
+   * @param args Flutter 通道传入的下载请求参数映射 / Download request arguments FlValue map.
+   * @return 创建或重置后的任务快照 / Newly created or reset LinuxTaskRecord snapshot.
+   */
   LinuxTaskRecord CreateTaskLocked(FlValue* args) {
     static std::atomic<uint64_t> seq{1};
     std::string url = GetFlString(args, "url");
@@ -1334,7 +1361,11 @@ class LinuxDownloaderEngine {
     return rec;
   }
 
-  /** @brief 在持锁状态下暂停指定任务 / Pauses a task under mu_. */
+  /**
+   * @brief 在持锁状态下暂停指定任务 / Pauses a task under mu_.
+   * @param id 目标任务唯一标识符 / Target task identifier.
+   * @return 任务记录指针，不存在时返回 nullptr / Pointer to the updated record, or nullptr if not found.
+   */
   LinuxTaskRecord* PauseLocked(const std::string& id) {
     auto it = tasks_.find(id);
     if (it == tasks_.end()) return nullptr;
@@ -1355,7 +1386,11 @@ class LinuxDownloaderEngine {
     return &r;
   }
 
-  /** @brief 在持锁状态下恢复已暂停或失败的任务 / Resumes a paused or failed task under mu_. */
+  /**
+   * @brief 在持锁状态下恢复已暂停或失败的任务 / Resumes a paused or failed task under mu_.
+   * @param id 目标任务唯一标识符 / Target task identifier.
+   * @return 任务记录指针，不存在时返回 nullptr / Pointer to the updated record, or nullptr if not found.
+   */
   LinuxTaskRecord* ResumeLocked(const std::string& id) {
     auto it = tasks_.find(id);
     if (it == tasks_.end()) return nullptr;
@@ -1372,7 +1407,12 @@ class LinuxDownloaderEngine {
     return &r;
   }
 
-  /** @brief 在持锁状态下取消任务并按需删除临时文件 / Cancels a task under mu_. */
+  /**
+   * @brief 在持锁状态下取消任务并按需删除临时文件 / Cancels a task under mu_.
+   * @param id 目标任务唯一标识符 / Target task identifier.
+   * @param del_partial 是否删除 `.part` 与 `.part.meta` 临时文件 / Whether to delete `.part` and `.part.meta` files.
+   * @return 任务记录指针，不存在时返回 nullptr / Pointer to the updated record, or nullptr if not found.
+   */
   LinuxTaskRecord* CancelLocked(const std::string& id, bool del_partial) {
     auto it = tasks_.find(id);
     if (it == tasks_.end()) return nullptr;
@@ -1405,7 +1445,11 @@ class LinuxDownloaderEngine {
     return &r;
   }
 
-  /** @brief 在持锁状态下重试任务 / Retries a task under mu_. */
+  /**
+   * @brief 在持锁状态下重试任务 / Retries a task under mu_.
+   * @param id 目标任务唯一标识符 / Target task identifier.
+   * @return 任务记录指针，不存在时返回 nullptr / Pointer to the updated record, or nullptr if not found.
+   */
   LinuxTaskRecord* RetryLocked(const std::string& id) {
     auto it = tasks_.find(id);
     if (it == tasks_.end()) return nullptr;
@@ -1440,7 +1484,12 @@ class LinuxDownloaderEngine {
     return &r;
   }
 
-  /** @brief 在持锁状态下移除任务记录并清理文件 / Removes a task record under mu_. */
+  /**
+   * @brief 在持锁状态下移除任务记录并清理文件 / Removes a task record under mu_.
+   * @param id 目标任务唯一标识符 / Target task identifier.
+   * @param del_file 是否同时删除最终目标文件 / Whether to also delete the final downloaded file.
+   * @return 移除成功返回 true，任务不存在返回 false / True if removed, false if not found.
+   */
   bool RemoveLocked(const std::string& id, bool del_file) {
     auto st = active_stops_.find(id);
     if (st != active_stops_.end()) {
@@ -1472,7 +1521,11 @@ class LinuxDownloaderEngine {
     }
   }
 
-  /** @brief 安全移除当前活跃停止控制对象 / Removes active stop control if matching. */
+  /**
+   * @brief 安全移除当前活跃停止控制对象 / Removes active stop control if matching.
+   * @param task_id 目标任务唯一标识符 / Target task identifier.
+   * @param stop_ctrl 当前工作线程持有的停止控制对象 / Stop control owned by the exiting worker.
+   */
   void EraseActiveStopLocked(
       const std::string& task_id,
       const std::shared_ptr<WorkerStopControl>& stop_ctrl) {
@@ -1524,6 +1577,9 @@ class LinuxDownloaderEngine {
    * @brief 执行单个任务的完整下载流程（支持 libcurl 多线程分片与无 libcurl 时 CLI 降级）。
    *
    * Executes a task's download lifecycle with libcurl multipart chunking or safe CLI fallback.
+   * @param task_id 目标任务唯一标识符 / Target task identifier.
+   * @param stop_ctrl 任务停止与临时文件清理控制对象 / Stop and partial-cleanup control object.
+   * @param finished_flag 线程退出时置为 true 的原子完成标志 / Atomic completion flag set to true on exit.
    */
   void RunWorker(std::string task_id,
                  std::shared_ptr<WorkerStopControl> stop_ctrl,
@@ -2811,6 +2867,10 @@ class LinuxDownloaderEngine {
     ScheduleQueueLocked();
   }
 
+  /**
+   * @brief 通过 notify-send 异步发送 Linux 桌面完成或失败通知 / Asynchronously sends a Linux desktop notification via notify-send.
+   * @param rec 触发通知的任务记录快照 / Task record snapshot triggering the notification.
+   */
   void SendDesktopNotificationLocked(const LinuxTaskRecord& rec) {
     if (!enable_notifications_ || !rec.notify_enabled) return;
     std::string title =
@@ -2828,6 +2888,10 @@ class LinuxDownloaderEngine {
     }
   }
 
+  /**
+   * @brief 将任务快照序列化并投递至 GTK 主线程派发 / Marshals a task snapshot onto the GTK main loop for EventChannel delivery.
+   * @param rec 待推送的任务记录快照 / Task record snapshot to emit.
+   */
   void EmitEventOnMain(const LinuxTaskRecord& rec) {
     FlValue* val = rec.ToFlValue();
     g_idle_add(
@@ -2840,6 +2904,10 @@ class LinuxDownloaderEngine {
         val);
   }
 
+  /**
+   * @brief 在 GTK 主线程向已注册的 EventChannel 发送事件载荷 / Sends an FlValue payload to the active Flutter EventChannel on the GTK main thread.
+   * @param v 待发送的 FlValue 事件载荷 / FlValue event payload to send.
+   */
   void SendEventValue(FlValue* v) {
     std::lock_guard<std::mutex> lock(mu_);
     if (plugin_ && plugin_->event_channel && plugin_->event_listening) {
@@ -2938,22 +3006,6 @@ class LinuxDownloaderEngine {
 
   ConnectionPermitPool connection_pool_{12};
   BandwidthLimiter global_bandwidth_limiter_{0};
-
-  /** @brief 单任务停止与退出清理控制对象 / Per-task worker stop and partial-cleanup control. */
-  struct WorkerStopControl {
-    /** 是否已请求停止 / Whether stop has been requested. */
-    std::atomic<bool> stopped{false};
-    /** 退出时是否删除临时文件与分片元数据 / Whether to delete .part and .part.meta on exit. */
-    std::atomic<bool> delete_partial_on_exit{false};
-  };
-
-  /** @brief 跟踪工作线程及其退出标志 / Tracks a worker thread and its completion flag. */
-  struct WorkerThreadEntry {
-    /** 工作线程对象 / Worker thread instance. */
-    std::thread thread;
-    /** 线程结束标志 / Atomic flag set when thread exits. */
-    std::shared_ptr<std::atomic<bool>> finished;
-  };
 
   std::map<std::string, LinuxTaskRecord> tasks_;
   std::map<std::string, std::shared_ptr<WorkerStopControl>> active_stops_;

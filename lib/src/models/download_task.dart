@@ -68,6 +68,9 @@ class DownloadError {
     );
   }
 
+  /// 返回便于调试与日志输出的错误描述字符串。
+  ///
+  /// Returns a debug-friendly string representation of this error.
   @override
   String toString() =>
       'DownloadError(code: $code, httpStatusCode: $httpStatusCode, message: $message)';
