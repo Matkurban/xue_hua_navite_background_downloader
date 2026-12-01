@@ -772,6 +772,254 @@ void main() {
       await dir.delete(recursive: true);
     }
   });
+
+  // 基于本地 HttpServer 的分片并行下载、暂停恢复与非 Range 降级端到端验证。
+  // End-to-end local HttpServer verification for parallel multipart, pause/resume, and fallback.
+  group('local HttpServer multipart downloads', () {
+    // 验证 3 线程分片并行下载收到多条 Range 请求且最终 SHA-256 一致。
+    // Verifies 3-thread parallel multipart download issues multiple Range requests and matches SHA-256.
+    testWidgets('3-thread parallel multipart download matches SHA-256', (
+      tester,
+    ) async {
+      final payload = List<int>.generate(
+        128 * 1024,
+        (i) => (i * 31 + 7) & 0xff,
+      );
+      final expectedDigest = sha256.convert(payload).toString();
+      var rangeRequests = 0;
+
+      final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+      server.listen((HttpRequest req) async {
+        final rangeHeader = req.headers.value(HttpHeaders.rangeHeader);
+        req.response.headers.set('Accept-Ranges', 'bytes');
+        req.response.headers.set('ETag', '"local-mp-v1"');
+        if (rangeHeader != null && rangeHeader.startsWith('bytes=')) {
+          rangeRequests++;
+          final parts = rangeHeader.substring('bytes='.length).split('-');
+          final start = int.parse(parts[0]);
+          final end = parts.length > 1 && parts[1].isNotEmpty
+              ? int.parse(parts[1])
+              : payload.length - 1;
+          final clampedEnd = end >= payload.length ? payload.length - 1 : end;
+          final slice = payload.sublist(start, clampedEnd + 1);
+          req.response.statusCode = HttpStatus.partialContent;
+          req.response.headers.set(
+            HttpHeaders.contentRangeHeader,
+            'bytes $start-$clampedEnd/${payload.length}',
+          );
+          req.response.contentLength = slice.length;
+          req.response.add(slice);
+        } else {
+          req.response.statusCode = HttpStatus.ok;
+          req.response.contentLength = payload.length;
+          req.response.add(payload);
+        }
+        await req.response.close();
+      });
+
+      final dir = await Directory.systemTemp.createTemp('xh_local_mp_');
+      try {
+        final url = 'http://127.0.0.1:${server.port}/parallel.bin';
+        final task = await downloader.enqueue(
+          DownloadRequest(
+            url: url,
+            saveDirectory: dir.path,
+            fileName: 'parallel.bin',
+            group: 'verify_local_mp',
+            conflictResolution: DownloadConflictResolution.overwrite,
+            notificationConfig: const DownloadNotificationConfig(
+              enabled: false,
+            ),
+            multipartConfig: const MultipartDownloadConfig(
+              enabled: true,
+              threadsPerTask: 3,
+              minFileSizeBytes: 1024,
+              minChunkSizeBytes: 1024,
+            ),
+          ),
+        );
+        final done = await _waitTerminal(downloader, task.taskId);
+        expect(
+          done.status,
+          DownloadStatus.completed,
+          reason: done.error?.message,
+        );
+        expect(done.isMultipart, isTrue);
+        expect(done.chunkCount, greaterThanOrEqualTo(2));
+        expect(rangeRequests, greaterThanOrEqualTo(3));
+        expect(await _sha256Hex(done.savePath), expectedDigest);
+        await downloader.removeTask(task.taskId, deleteFile: true);
+      } finally {
+        await server.close(force: true);
+        await dir.delete(recursive: true);
+      }
+    });
+
+    // 验证限速分片下载中途暂停并恢复后 SHA-256 与源数据完全一致。
+    // Verifies throttled multipart download paused mid-transfer and resumed matches SHA-256.
+    testWidgets('multipart pause and resume matches SHA-256', (tester) async {
+      final payload = List<int>.generate(
+        128 * 1024,
+        (i) => (i * 17 + 3) & 0xff,
+      );
+      final expectedDigest = sha256.convert(payload).toString();
+      var throttleEnabled = true;
+
+      final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+      server.listen((HttpRequest req) async {
+        final rangeHeader = req.headers.value(HttpHeaders.rangeHeader);
+        req.response.headers.set('Accept-Ranges', 'bytes');
+        req.response.headers.set('ETag', '"local-pause-v1"');
+        var start = 0;
+        var end = payload.length - 1;
+        if (rangeHeader != null && rangeHeader.startsWith('bytes=')) {
+          final parts = rangeHeader.substring('bytes='.length).split('-');
+          start = int.parse(parts[0]);
+          if (parts.length > 1 && parts[1].isNotEmpty) {
+            end = int.parse(parts[1]);
+          }
+          if (end >= payload.length) end = payload.length - 1;
+          req.response.statusCode = HttpStatus.partialContent;
+          req.response.headers.set(
+            HttpHeaders.contentRangeHeader,
+            'bytes $start-$end/${payload.length}',
+          );
+        } else {
+          req.response.statusCode = HttpStatus.ok;
+        }
+        final totalSlice = end - start + 1;
+        req.response.contentLength = totalSlice;
+        try {
+          var offset = start;
+          const step = 4096;
+          while (offset <= end) {
+            final nextEnd = (offset + step - 1) <= end
+                ? (offset + step - 1)
+                : end;
+            req.response.add(payload.sublist(offset, nextEnd + 1));
+            await req.response.flush();
+            offset = nextEnd + 1;
+            if (throttleEnabled && totalSlice > 1) {
+              await Future<void>.delayed(const Duration(milliseconds: 25));
+            }
+          }
+          await req.response.close();
+        } catch (_) {
+          // 暂停时客户端主动断开连接 / Client disconnected intentionally on pause.
+        }
+      });
+
+      final dir = await Directory.systemTemp.createTemp('xh_local_mp_pause_');
+      try {
+        final url = 'http://127.0.0.1:${server.port}/pause.bin';
+        final task = await downloader.enqueue(
+          DownloadRequest(
+            url: url,
+            saveDirectory: dir.path,
+            fileName: 'pause.bin',
+            group: 'verify_local_mp_pause',
+            conflictResolution: DownloadConflictResolution.overwrite,
+            notificationConfig: const DownloadNotificationConfig(
+              enabled: false,
+            ),
+            multipartConfig: const MultipartDownloadConfig(
+              enabled: true,
+              threadsPerTask: 3,
+              minFileSizeBytes: 1024,
+              minChunkSizeBytes: 1024,
+            ),
+          ),
+        );
+
+        final waitDeadline = DateTime.now().add(const Duration(seconds: 15));
+        while (DateTime.now().isBefore(waitDeadline)) {
+          final current = await downloader.getTask(task.taskId);
+          if (current != null &&
+              (current.downloadedBytes > 4096 ||
+                  current.status == DownloadStatus.completed)) {
+            break;
+          }
+          await Future<void>.delayed(const Duration(milliseconds: 50));
+        }
+
+        final paused = await downloader.pause(task.taskId);
+        expect(paused, isNotNull);
+        if (paused!.status == DownloadStatus.paused) {
+          throttleEnabled = false;
+          final resumed = await downloader.resume(task.taskId);
+          expect(resumed, isNotNull);
+        }
+
+        final done = await _waitTerminal(downloader, task.taskId);
+        expect(
+          done.status,
+          DownloadStatus.completed,
+          reason: done.error?.message,
+        );
+        expect(await _sha256Hex(done.savePath), expectedDigest);
+        await downloader.removeTask(task.taskId, deleteFile: true);
+      } finally {
+        await server.close(force: true);
+        await dir.delete(recursive: true);
+      }
+    });
+
+    // 验证服务端忽略 Range 返回 200 OK 时自动降级单流并匹配 SHA-256。
+    // Verifies non-Range server returning 200 OK falls back to single stream and matches SHA-256.
+    testWidgets(
+      'non-Range server falls back to single stream and matches SHA-256',
+      (tester) async {
+        final payload = List<int>.generate(
+          64 * 1024,
+          (i) => (i * 13 + 5) & 0xff,
+        );
+        final expectedDigest = sha256.convert(payload).toString();
+
+        final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+        server.listen((HttpRequest req) async {
+          req.response.statusCode = HttpStatus.ok;
+          req.response.contentLength = payload.length;
+          req.response.add(payload);
+          await req.response.close();
+        });
+
+        final dir = await Directory.systemTemp.createTemp('xh_local_mp_fb_');
+        try {
+          final url = 'http://127.0.0.1:${server.port}/fallback.bin';
+          final task = await downloader.enqueue(
+            DownloadRequest(
+              url: url,
+              saveDirectory: dir.path,
+              fileName: 'fallback.bin',
+              group: 'verify_local_mp_fallback',
+              conflictResolution: DownloadConflictResolution.overwrite,
+              notificationConfig: const DownloadNotificationConfig(
+                enabled: false,
+              ),
+              multipartConfig: const MultipartDownloadConfig(
+                enabled: true,
+                threadsPerTask: 3,
+                minFileSizeBytes: 1024,
+                minChunkSizeBytes: 1024,
+                fallbackToSingleStream: true,
+              ),
+            ),
+          );
+          final done = await _waitTerminal(downloader, task.taskId);
+          expect(
+            done.status,
+            DownloadStatus.completed,
+            reason: done.error?.message,
+          );
+          expect(await _sha256Hex(done.savePath), expectedDigest);
+          await downloader.removeTask(task.taskId, deleteFile: true);
+        } finally {
+          await server.close(force: true);
+          await dir.delete(recursive: true);
+        }
+      },
+    );
+  });
 }
 
 /// Apple keeps the queue in Application Support JSON. Android uses its

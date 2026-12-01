@@ -13,16 +13,28 @@ import io.flutter.plugin.common.EventChannel
 import io.flutter.plugin.common.MethodCall
 import io.flutter.plugin.common.MethodChannel
 import org.mockito.Mockito
+import java.io.BufferedInputStream
+import java.io.BufferedOutputStream
 import java.io.File
+import java.io.OutputStream
+import java.net.InetAddress
+import java.net.ServerSocket
+import java.net.Socket
+import java.security.MessageDigest
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicReference
 import kotlin.io.path.createTempDirectory
 import kotlin.test.AfterTest
 import kotlin.test.BeforeTest
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
+import kotlin.test.assertNotNull
 import kotlin.test.assertTrue
 
 internal class XueHuaNaviteBackgroundDownloaderPluginTest {
@@ -569,6 +581,868 @@ internal class XueHuaNaviteBackgroundDownloaderPluginTest {
             }
         )
         assertEquals("queued", queuedStatus)
+    }
+
+    /**
+     * 验证 3 线程分片下载发出多条 Range 206 请求、最终 SHA-256 一致且清理临时文件。
+     *
+     * Verifies 3-thread multipart download issues multiple Range 206 requests, matches SHA-256,
+     * and removes `.part` and `.part.meta` upon completion.
+     */
+    @Test
+    fun multipartDownload_threeThreads_splitsRangeAndMatchesSha256() {
+        val payload = deterministicBytes(128 * 1024, seed = 11)
+        val expectedSha = sha256Hex(payload)
+        val range206Count = AtomicInteger(0)
+
+        val server = startLocalServer { exchange ->
+            serveBytesWithRange(
+                req = exchange,
+                payload = payload,
+                etag = "\"mp-v1\"",
+                supportRange = true,
+                range206Counter = range206Count
+            )
+        }
+        val plugin = createConfiguredTestPlugin()
+        try {
+            val url = "http://127.0.0.1:${server.address.port}/three_threads.bin"
+            invokeMethod(
+                plugin,
+                "enqueue",
+                mapOf(
+                    "taskId" to "mp_3threads",
+                    "url" to url,
+                    "saveDirectory" to tempDir.absolutePath,
+                    "fileName" to "three_threads.bin",
+                    "maxRetries" to 1,
+                    "multipartConfig" to mapOf(
+                        "enabled" to true,
+                        "threadsPerTask" to 3,
+                        "minFileSizeBytes" to 1024,
+                        "minChunkSizeBytes" to 1024
+                    )
+                )
+            )
+
+            val done = waitForTerminalTask(plugin, "mp_3threads")
+            assertEquals("completed", done["status"], "Expected completed, got $done")
+            assertEquals(true, done["isMultipart"])
+            assertEquals(3, (done["chunkCount"] as Number).toInt())
+            assertTrue(
+                range206Count.get() >= 3,
+                "Expected >= 3 Range 206 requests, got ${range206Count.get()}"
+            )
+
+            val targetFile = File(tempDir, "three_threads.bin")
+            assertTrue(targetFile.exists(), "Final target file must exist")
+            assertEquals(expectedSha, sha256Hex(targetFile.readBytes()))
+            assertFalse(File("${targetFile.absolutePath}.part").exists(), ".part should be deleted")
+            assertFalse(File("${targetFile.absolutePath}.part.meta").exists(), ".part.meta should be deleted")
+        } finally {
+            shutdownTestResources(plugin, server)
+        }
+    }
+
+    /**
+     * 验证服务端忽略 Range 返回 200 OK 时自动降级单流下载且 SHA-256 一致。
+     *
+     * Verifies automatic fallback to single-stream download when the server ignores Range and returns 200 OK.
+     */
+    @Test
+    fun multipartDownload_serverIgnoresRange_fallsBackToSingleStream() {
+        val payload = deterministicBytes(64 * 1024, seed = 23)
+        val expectedSha = sha256Hex(payload)
+
+        val server = startLocalServer { exchange ->
+            serveBytesWithRange(
+                req = exchange,
+                payload = payload,
+                etag = "\"no-range-v1\"",
+                supportRange = false
+            )
+        }
+        val plugin = createConfiguredTestPlugin()
+        try {
+            val url = "http://127.0.0.1:${server.address.port}/fallback.bin"
+            invokeMethod(
+                plugin,
+                "enqueue",
+                mapOf(
+                    "taskId" to "mp_fallback",
+                    "url" to url,
+                    "saveDirectory" to tempDir.absolutePath,
+                    "fileName" to "fallback.bin",
+                    "maxRetries" to 0,
+                    "multipartConfig" to mapOf(
+                        "enabled" to true,
+                        "threadsPerTask" to 3,
+                        "minFileSizeBytes" to 1024,
+                        "minChunkSizeBytes" to 1024,
+                        "fallbackToSingleStream" to true
+                    )
+                )
+            )
+
+            val done = waitForTerminalTask(plugin, "mp_fallback")
+            assertEquals("completed", done["status"], "Expected completed, got $done")
+            val targetFile = File(tempDir, "fallback.bin")
+            assertTrue(targetFile.exists())
+            assertEquals(expectedSha, sha256Hex(targetFile.readBytes()))
+        } finally {
+            shutdownTestResources(plugin, server)
+        }
+    }
+
+    /**
+     * 验证禁用单流降级且服务端不支持 Range 时失败并返回 multipart_not_supported 错误码。
+     *
+     * Verifies failure with `multipart_not_supported` when `fallbackToSingleStream = false` and server returns 200.
+     */
+    @Test
+    fun multipartDownload_fallbackDisabledAndNoRange_failsWithMultipartNotSupported() {
+        val payload = deterministicBytes(32 * 1024, seed = 31)
+
+        val server = startLocalServer { exchange ->
+            serveBytesWithRange(
+                req = exchange,
+                payload = payload,
+                etag = "\"no-range-strict\"",
+                supportRange = false
+            )
+        }
+        val plugin = createConfiguredTestPlugin()
+        try {
+            val url = "http://127.0.0.1:${server.address.port}/strict.bin"
+            invokeMethod(
+                plugin,
+                "enqueue",
+                mapOf(
+                    "taskId" to "mp_strict",
+                    "url" to url,
+                    "saveDirectory" to tempDir.absolutePath,
+                    "fileName" to "strict.bin",
+                    "maxRetries" to 0,
+                    "multipartConfig" to mapOf(
+                        "enabled" to true,
+                        "threadsPerTask" to 3,
+                        "minFileSizeBytes" to 1024,
+                        "minChunkSizeBytes" to 1024,
+                        "fallbackToSingleStream" to false
+                    )
+                )
+            )
+
+            val done = waitForTerminalTask(plugin, "mp_strict")
+            assertEquals("failed", done["status"], "Expected failed, got $done")
+            val errorMap = done["error"] as? Map<*, *>
+            assertNotNull(errorMap, "Expected structured error map")
+            assertEquals("multipart_not_supported", errorMap["code"])
+        } finally {
+            shutdownTestResources(plugin, server)
+        }
+    }
+
+    /**
+     * 验证分片下载中途暂停会持久化 .part.meta 断点，恢复后完整落盘且 SHA-256 一致。
+     *
+     * Verifies mid-download pause persists `.part.meta` with partial bytes and resume completes with matching SHA-256.
+     */
+    @Test
+    fun multipartDownload_pauseAndResume_persistsSidecarAndMatchesSha256() {
+        val payload = deterministicBytes(128 * 1024, seed = 41)
+        val expectedSha = sha256Hex(payload)
+        val throttled = AtomicBoolean(true)
+
+        val server = startLocalServer { exchange ->
+            serveBytesWithRange(
+                req = exchange,
+                payload = payload,
+                etag = "\"pause-v1\"",
+                supportRange = true,
+                throttleFlag = throttled
+            )
+        }
+        val plugin = createConfiguredTestPlugin()
+        try {
+            val url = "http://127.0.0.1:${server.address.port}/pause_resume.bin"
+            invokeMethod(
+                plugin,
+                "enqueue",
+                mapOf(
+                    "taskId" to "mp_pause",
+                    "url" to url,
+                    "saveDirectory" to tempDir.absolutePath,
+                    "fileName" to "pause_resume.bin",
+                    "maxRetries" to 1,
+                    "multipartConfig" to mapOf(
+                        "enabled" to true,
+                        "threadsPerTask" to 3,
+                        "minFileSizeBytes" to 1024,
+                        "minChunkSizeBytes" to 1024
+                    )
+                )
+            )
+
+            waitUntilDownloadedBytes(plugin, "mp_pause", minBytes = 4096L)
+            val paused = invokeMethod(plugin, "pause", mapOf("taskId" to "mp_pause")) as? Map<*, *>
+            assertNotNull(paused)
+            assertEquals("paused", paused["status"])
+            val downloadedAtPause = (paused["downloadedBytes"] as Number).toLong()
+            val totalAtPause = (paused["totalBytes"] as Number).toLong()
+            assertTrue(
+                downloadedAtPause in 1L until totalAtPause,
+                "Expected 0 < downloadedBytes < totalBytes, got $downloadedAtPause / $totalAtPause"
+            )
+
+            val targetFile = File(tempDir, "pause_resume.bin")
+            assertTrue(
+                File("${targetFile.absolutePath}.part.meta").exists(),
+                "Expected .part.meta sidecar to exist while paused"
+            )
+
+            throttled.set(false)
+            val resumed = invokeMethod(plugin, "resume", mapOf("taskId" to "mp_pause")) as? Map<*, *>
+            assertNotNull(resumed)
+
+            val done = waitForTerminalTask(plugin, "mp_pause")
+            assertEquals("completed", done["status"], "Expected completed after resume, got $done")
+            assertEquals(expectedSha, sha256Hex(targetFile.readBytes()))
+        } finally {
+            shutdownTestResources(plugin, server)
+        }
+    }
+
+    /**
+     * 验证暂停期间远端 ETag 与内容变更时，恢复后自动重置并下载到最新内容。
+     *
+     * Verifies resume resets and downloads the updated payload when remote ETag and content change while paused.
+     */
+    @Test
+    fun multipartDownload_remoteEtagChangedWhilePaused_resetsAndDownloadsNewContent() {
+        val payloadV1 = deterministicBytes(128 * 1024, seed = 51)
+        val payloadV2 = deterministicBytes(128 * 1024, seed = 99)
+        val expectedShaV2 = sha256Hex(payloadV2)
+        val activePayload = AtomicReference(payloadV1)
+        val activeEtag = AtomicReference("\"etag-v1\"")
+        val throttled = AtomicBoolean(true)
+
+        val server = startLocalServer { exchange ->
+            serveBytesWithRange(
+                req = exchange,
+                payload = activePayload.get(),
+                etag = activeEtag.get(),
+                supportRange = true,
+                throttleFlag = throttled
+            )
+        }
+        val plugin = createConfiguredTestPlugin()
+        try {
+            val url = "http://127.0.0.1:${server.address.port}/etag_change.bin"
+            invokeMethod(
+                plugin,
+                "enqueue",
+                mapOf(
+                    "taskId" to "mp_etag",
+                    "url" to url,
+                    "saveDirectory" to tempDir.absolutePath,
+                    "fileName" to "etag_change.bin",
+                    "maxRetries" to 2,
+                    "multipartConfig" to mapOf(
+                        "enabled" to true,
+                        "threadsPerTask" to 3,
+                        "minFileSizeBytes" to 1024,
+                        "minChunkSizeBytes" to 1024,
+                        "validateRangeConsistency" to true
+                    )
+                )
+            )
+
+            waitUntilDownloadedBytes(plugin, "mp_etag", minBytes = 4096L)
+            val paused = invokeMethod(plugin, "pause", mapOf("taskId" to "mp_etag")) as? Map<*, *>
+            assertNotNull(paused)
+            assertEquals("paused", paused["status"])
+
+            activePayload.set(payloadV2)
+            activeEtag.set("\"etag-v2\"")
+            throttled.set(false)
+
+            invokeMethod(plugin, "resume", mapOf("taskId" to "mp_etag"))
+            val done = waitForTerminalTask(plugin, "mp_etag")
+            assertEquals("completed", done["status"], "Expected completed with new ETag payload, got $done")
+
+            val targetFile = File(tempDir, "etag_change.bin")
+            assertTrue(targetFile.exists())
+            assertEquals(expectedShaV2, sha256Hex(targetFile.readBytes()))
+        } finally {
+            shutdownTestResources(plugin, server)
+        }
+    }
+
+    /**
+     * 验证小于阈值的文件以及 POST 请求自动跳过分片并单流成功完成。
+     *
+     * Verifies files below `minFileSizeBytes` and HTTP `POST` requests bypass multipart and complete via single stream.
+     */
+    @Test
+    fun multipartDownload_smallFileAndPost_skipsMultipartAndCompletes() {
+        val smallPayload = deterministicBytes(512, seed = 61)
+        val postPayload = deterministicBytes(16 * 1024, seed = 67)
+
+        val server = startLocalServer { req ->
+            val path = req.path
+            if (path == "/small.bin") {
+                serveBytesWithRange(
+                    req = req,
+                    payload = smallPayload,
+                    etag = "\"small-v1\"",
+                    supportRange = true
+                )
+            } else {
+                req.sendResponse(
+                    statusCode = 200,
+                    statusText = "OK",
+                    headers = mapOf("Content-Type" to "application/octet-stream"),
+                    contentLength = postPayload.size.toLong()
+                ) { out ->
+                    out.write(postPayload)
+                    out.flush()
+                }
+            }
+        }
+        val plugin = createConfiguredTestPlugin()
+        try {
+            val baseUrl = "http://127.0.0.1:${server.address.port}"
+            invokeMethod(
+                plugin,
+                "enqueue",
+                mapOf(
+                    "taskId" to "mp_small",
+                    "url" to "$baseUrl/small.bin",
+                    "saveDirectory" to tempDir.absolutePath,
+                    "fileName" to "small.bin",
+                    "maxRetries" to 0,
+                    "multipartConfig" to mapOf(
+                        "enabled" to true,
+                        "threadsPerTask" to 3,
+                        "minFileSizeBytes" to 4096,
+                        "minChunkSizeBytes" to 1024
+                    )
+                )
+            )
+            val smallDone = waitForTerminalTask(plugin, "mp_small")
+            assertEquals("completed", smallDone["status"])
+            assertEquals(false, smallDone["isMultipart"])
+            assertEquals(sha256Hex(smallPayload), sha256Hex(File(tempDir, "small.bin").readBytes()))
+
+            invokeMethod(
+                plugin,
+                "enqueue",
+                mapOf(
+                    "taskId" to "mp_post",
+                    "url" to "$baseUrl/post.bin",
+                    "saveDirectory" to tempDir.absolutePath,
+                    "fileName" to "post.bin",
+                    "method" to "POST",
+                    "postBody" to "{\"test\":true}",
+                    "maxRetries" to 0,
+                    "multipartConfig" to mapOf(
+                        "enabled" to true,
+                        "threadsPerTask" to 3,
+                        "minFileSizeBytes" to 1024,
+                        "minChunkSizeBytes" to 1024
+                    )
+                )
+            )
+            val postDone = waitForTerminalTask(plugin, "mp_post")
+            assertEquals("completed", postDone["status"])
+            assertEquals(false, postDone["isMultipart"])
+            assertEquals(sha256Hex(postPayload), sha256Hex(File(tempDir, "post.bin").readBytes()))
+        } finally {
+            shutdownTestResources(plugin, server)
+        }
+    }
+
+    /**
+     * 验证限速下载中 cancel(deletePartialFile = true) 后立即 retry 不会导致旧线程误删新线程文件。
+     *
+     * Verifies `cancel(deletePartialFile = true)` followed immediately by `retry` completes cleanly
+     * without the exiting worker deleting the new worker's partial or final files.
+     */
+    @Test
+    fun cancelWithDeleteThenImmediateRetry_doesNotDeleteNewWorkerFiles() {
+        val payload = deterministicBytes(128 * 1024, seed = 73)
+        val expectedSha = sha256Hex(payload)
+        val throttled = AtomicBoolean(true)
+
+        val server = startLocalServer { exchange ->
+            serveBytesWithRange(
+                req = exchange,
+                payload = payload,
+                etag = "\"race-retry-v1\"",
+                supportRange = true,
+                throttleFlag = throttled
+            )
+        }
+        val plugin = createConfiguredTestPlugin()
+        try {
+            val url = "http://127.0.0.1:${server.address.port}/cancel_retry.bin"
+            invokeMethod(
+                plugin,
+                "enqueue",
+                mapOf(
+                    "taskId" to "mp_cancel_retry",
+                    "url" to url,
+                    "saveDirectory" to tempDir.absolutePath,
+                    "fileName" to "cancel_retry.bin",
+                    "maxRetries" to 1,
+                    "multipartConfig" to mapOf(
+                        "enabled" to true,
+                        "threadsPerTask" to 3,
+                        "minFileSizeBytes" to 1024,
+                        "minChunkSizeBytes" to 1024
+                    )
+                )
+            )
+
+            waitUntilDownloadedBytes(plugin, "mp_cancel_retry", minBytes = 4096L)
+            invokeMethod(
+                plugin,
+                "cancel",
+                mapOf("taskId" to "mp_cancel_retry", "deletePartialFile" to true)
+            )
+            throttled.set(false)
+            val retried = invokeMethod(plugin, "retry", mapOf("taskId" to "mp_cancel_retry")) as? Map<*, *>
+            assertNotNull(retried)
+
+            val done = waitForTerminalTask(plugin, "mp_cancel_retry")
+            assertEquals("completed", done["status"], "Expected completed after cancel+retry, got $done")
+
+            val targetFile = File(tempDir, "cancel_retry.bin")
+            assertTrue(targetFile.exists(), "Final target file must exist after retry")
+            assertEquals(expectedSha, sha256Hex(targetFile.readBytes()))
+        } finally {
+            shutdownTestResources(plugin, server)
+        }
+    }
+
+    /**
+     * 创建已关闭通知与磁盘空间预检的 JVM 测试用插件实例。
+     *
+     * Creates a JVM test plugin instance with notifications and disk space pre-checks disabled.
+     *
+     * @return 初始化完成的插件实例 / Configured plugin instance for JVM unit tests.
+     */
+    private fun createConfiguredTestPlugin(): XueHuaNaviteBackgroundDownloaderPlugin {
+        val plugin = XueHuaNaviteBackgroundDownloaderPlugin()
+        val mockContext = Mockito.mock(Context::class.java)
+        Mockito.`when`(mockContext.filesDir).thenReturn(tempDir)
+        plugin.applicationContext = mockContext
+        plugin.sdkIntProvider = { 24 }
+        plugin.mainThreadPoster = { it.run() }
+        plugin.foregroundServiceDispatcher = RecordingDispatcher()
+        invokeMethod(
+            plugin,
+            "configure",
+            mapOf(
+                "maxConcurrentTasks" to 2,
+                "enableNotifications" to false,
+                "checkDiskSpace" to false,
+                "progressUpdateIntervalMs" to 50
+            )
+        )
+        return plugin
+    }
+
+    /**
+     * 同步调用插件 MethodChannel 方法并等待异步 Result 完成。
+     *
+     * Synchronously invokes a plugin method call and awaits its [MethodChannel.Result].
+     *
+     * @param plugin 目标插件实例 / Target plugin instance.
+     * @param method 方法名称 / Method name.
+     * @param args 可选参数映射 / Optional arguments map.
+     * @return 方法成功返回值 / Result value returned via `success`.
+     */
+    private fun invokeMethod(
+        plugin: XueHuaNaviteBackgroundDownloaderPlugin,
+        method: String,
+        args: Any? = null
+    ): Any? {
+        val latch = CountDownLatch(1)
+        val valueRef = AtomicReference<Any?>()
+        val errorRef = AtomicReference<String?>()
+        plugin.onMethodCall(
+            MethodCall(method, args),
+            object : MethodChannel.Result {
+                override fun success(result: Any?) {
+                    valueRef.set(result)
+                    latch.countDown()
+                }
+
+                override fun error(errorCode: String, errorMessage: String?, errorDetails: Any?) {
+                    errorRef.set("$errorCode: $errorMessage")
+                    latch.countDown()
+                }
+
+                override fun notImplemented() {
+                    errorRef.set("notImplemented: $method")
+                    latch.countDown()
+                }
+            }
+        )
+        assertTrue(latch.await(15, TimeUnit.SECONDS), "Timed out waiting for method '$method'")
+        assertEquals(null, errorRef.get(), "Unexpected error for method '$method': ${errorRef.get()}")
+        return valueRef.get()
+    }
+
+    /**
+     * 轮询等待任务达到终态（completed / failed / canceled）。
+     *
+     * Polls `getTask` until the task reaches a terminal state (`completed`, `failed`, or `canceled`).
+     *
+     * @param plugin 目标插件实例 / Target plugin instance.
+     * @param taskId 任务唯一标识符 / Unique task identifier.
+     * @param timeoutMs 最大等待毫秒数 / Maximum wait duration in milliseconds.
+     * @return 终态任务快照映射 / Terminal task snapshot map.
+     */
+    private fun waitForTerminalTask(
+        plugin: XueHuaNaviteBackgroundDownloaderPlugin,
+        taskId: String,
+        timeoutMs: Long = 20_000L
+    ): Map<*, *> {
+        val deadline = System.currentTimeMillis() + timeoutMs
+        var latest: Map<*, *>? = null
+        while (System.currentTimeMillis() < deadline) {
+            latest = invokeMethod(plugin, "getTask", mapOf("taskId" to taskId)) as? Map<*, *>
+            val status = latest?.get("status") as? String
+            if (status == "completed" || status == "failed" || status == "canceled") {
+                return latest
+            }
+            Thread.sleep(50L)
+        }
+        throw AssertionError("Task $taskId did not reach terminal state in ${timeoutMs}ms; last=$latest")
+    }
+
+    /**
+     * 轮询等待任务至少写入指定字节数。
+     *
+     * Polls `getTask` until the task has downloaded at least [minBytes] bytes.
+     *
+     * @param plugin 目标插件实例 / Target plugin instance.
+     * @param taskId 任务唯一标识符 / Unique task identifier.
+     * @param minBytes 期望最小已下载字节数 / Minimum downloaded byte threshold.
+     * @param timeoutMs 最大等待毫秒数 / Maximum wait duration in milliseconds.
+     */
+    private fun waitUntilDownloadedBytes(
+        plugin: XueHuaNaviteBackgroundDownloaderPlugin,
+        taskId: String,
+        minBytes: Long,
+        timeoutMs: Long = 15_000L
+    ) {
+        val deadline = System.currentTimeMillis() + timeoutMs
+        while (System.currentTimeMillis() < deadline) {
+            val current = invokeMethod(plugin, "getTask", mapOf("taskId" to taskId)) as? Map<*, *>
+            val bytes = (current?.get("downloadedBytes") as? Number)?.toLong() ?: 0L
+            val status = current?.get("status") as? String
+            if (bytes >= minBytes || status == "completed" || status == "failed") {
+                return
+            }
+            Thread.sleep(30L)
+        }
+        throw AssertionError("Task $taskId did not download $minBytes bytes in ${timeoutMs}ms")
+    }
+
+    /**
+     * 基于标准 `java.net.ServerSocket` 的轻量级本地 HTTP/1.1 测试服务器与请求上下文。
+     *
+     * Lightweight loopback HTTP/1.1 test server built on standard `java.net.ServerSocket`
+     * (compatible with Android JVM unit test classpath without `jdk.httpserver`).
+     */
+    private class LocalHttpRequest(
+        val method: String,
+        val path: String,
+        val headers: Map<String, String>,
+        private val out: OutputStream
+    ) {
+        /**
+         * 发送 HTTP/1.1 状态行、响应头并通过回调写出响应体。
+         *
+         * Writes HTTP/1.1 status line, headers, and optional response body via [bodyWriter].
+         */
+        fun sendResponse(
+            statusCode: Int,
+            statusText: String,
+            headers: Map<String, String>,
+            contentLength: Long,
+            bodyWriter: ((OutputStream) -> Unit)? = null
+        ) {
+            val sb = StringBuilder()
+            sb.append("HTTP/1.1 ").append(statusCode).append(' ').append(statusText).append("\r\n")
+            sb.append("Connection: close\r\n")
+            if (contentLength >= 0L) {
+                sb.append("Content-Length: ").append(contentLength).append("\r\n")
+            }
+            for ((k, v) in headers) {
+                sb.append(k).append(": ").append(v).append("\r\n")
+            }
+            sb.append("\r\n")
+            out.write(sb.toString().toByteArray(Charsets.ISO_8859_1))
+            out.flush()
+            bodyWriter?.invoke(out)
+            out.flush()
+        }
+    }
+
+    /**
+     * 轻量级本地循环测试 HTTP 服务器。
+     *
+     * Lightweight loopback test HTTP server exposing [address] and [stop].
+     */
+    private class LocalTestHttpServer(
+        private val serverSocket: ServerSocket,
+        private val executor: java.util.concurrent.ExecutorService
+    ) {
+        val address: java.net.InetSocketAddress =
+            java.net.InetSocketAddress("127.0.0.1", serverSocket.localPort)
+        private val running = AtomicBoolean(true)
+
+        fun isRunning(): Boolean = running.get()
+
+        fun stop() {
+            running.set(false)
+            runCatching { serverSocket.close() }
+            runCatching { executor.shutdownNow() }
+        }
+    }
+
+    /**
+     * 在 127.0.0.1 随机端口启动带多线程执行器的本地 HTTP 测试服务器。
+     *
+     * Starts a local loopback HTTP/1.1 test server on an ephemeral port backed by a thread pool.
+     *
+     * @param handler HTTP 请求处理回调 / Request handler lambda.
+     * @return 已启动的本地测试服务器实例 / Started [LocalTestHttpServer] instance.
+     */
+    private fun startLocalServer(handler: (LocalHttpRequest) -> Unit): LocalTestHttpServer {
+        val serverSocket = ServerSocket(0, 64, InetAddress.getByName("127.0.0.1"))
+        val executor = Executors.newCachedThreadPool()
+        val server = LocalTestHttpServer(serverSocket, executor)
+        executor.execute {
+            while (server.isRunning()) {
+                val socket: Socket = try {
+                    serverSocket.accept()
+                } catch (_: Throwable) {
+                    break
+                }
+                executor.execute {
+                    socket.use { s ->
+                        try {
+                            s.soTimeout = 10_000
+                            val input = BufferedInputStream(s.getInputStream())
+                            val output = BufferedOutputStream(s.getOutputStream())
+                            val requestLine = readHttpLine(input) ?: return@execute
+                            val tokens = requestLine.split(" ")
+                            if (tokens.size < 2) return@execute
+                            val method = tokens[0].uppercase()
+                            val path = tokens[1]
+                            val headers = mutableMapOf<String, String>()
+                            var contentLength = 0
+                            while (true) {
+                                val line = readHttpLine(input) ?: break
+                                if (line.isEmpty()) break
+                                val colon = line.indexOf(':')
+                                if (colon > 0) {
+                                    val k = line.substring(0, colon).trim().lowercase()
+                                    val v = line.substring(colon + 1).trim()
+                                    headers[k] = v
+                                    if (k == "content-length") {
+                                        contentLength = v.toIntOrNull() ?: 0
+                                    }
+                                }
+                            }
+                            if (contentLength > 0) {
+                                val discard = ByteArray(contentLength)
+                                var readTotal = 0
+                                while (readTotal < contentLength) {
+                                    val n = input.read(discard, readTotal, contentLength - readTotal)
+                                    if (n <= 0) break
+                                    readTotal += n
+                                }
+                            }
+                            handler(LocalHttpRequest(method, path, headers, output))
+                        } catch (_: Throwable) {
+                            // 客户端主动断开连接或服务关闭 / Client disconnected or server stopped.
+                        }
+                    }
+                }
+            }
+        }
+        return server
+    }
+
+    /**
+     * 从输入流读取一行以 CRLF 或 LF 结尾的 HTTP 文本行。
+     *
+     * Reads a single CRLF- or LF-terminated HTTP header line from [input].
+     */
+    private fun readHttpLine(input: BufferedInputStream): String? {
+        val sb = StringBuilder()
+        var sawAny = false
+        while (true) {
+            val b = input.read()
+            if (b == -1) {
+                return if (sawAny) sb.toString() else null
+            }
+            sawAny = true
+            if (b == '\n'.code) {
+                if (sb.isNotEmpty() && sb[sb.length - 1] == '\r') {
+                    sb.deleteCharAt(sb.length - 1)
+                }
+                return sb.toString()
+            }
+            sb.append(b.toChar())
+        }
+    }
+
+    /**
+     * 统一释放插件与本地测试 HTTP 服务器资源。
+     *
+     * Detaches the plugin and stops the local [LocalTestHttpServer].
+     *
+     * @param plugin 插件实例 / Plugin instance to detach.
+     * @param server 本地 HTTP 测试服务器实例 / Local [LocalTestHttpServer] to stop.
+     */
+    private fun shutdownTestResources(
+        plugin: XueHuaNaviteBackgroundDownloaderPlugin,
+        server: LocalTestHttpServer
+    ) {
+        runCatching {
+            val binding = Mockito.mock(FlutterPlugin.FlutterPluginBinding::class.java)
+            plugin.onDetachedFromEngine(binding)
+        }
+        runCatching { server.stop() }
+    }
+
+    /**
+     * 处理支持或忽略 HTTP Range、If-Range 与可选限速分块写出的测试响应。
+     *
+     * Serves deterministic byte payloads with optional Range/If-Range support and chunked throttling.
+     *
+     * @param req HTTP 请求上下文 / Active [LocalHttpRequest].
+     * @param payload 源字节数组 / Source payload bytes.
+     * @param etag 响应 ETag 值 / Response `ETag` header value.
+     * @param supportRange 是否支持 206 Partial Content / Whether to honor `Range` headers.
+     * @param range206Counter 可选 206 请求计数器 / Optional counter incremented for every 206 response.
+     * @param throttleFlag 可选限速开关 / Optional atomic flag enabling chunked sleep throttling.
+     */
+    private fun serveBytesWithRange(
+        req: LocalHttpRequest,
+        payload: ByteArray,
+        etag: String,
+        supportRange: Boolean,
+        range206Counter: AtomicInteger? = null,
+        throttleFlag: AtomicBoolean? = null
+    ) {
+        val rangeHeader = req.headers["range"]
+        val ifRangeHeader = req.headers["if-range"]
+
+        val respHeaders = linkedMapOf(
+            "Content-Type" to "application/octet-stream",
+            "ETag" to etag
+        )
+        if (supportRange) {
+            respHeaders["Accept-Ranges"] = "bytes"
+        }
+
+        if (req.method == "HEAD") {
+            req.sendResponse(200, "OK", respHeaders, payload.size.toLong())
+            return
+        }
+
+        val ifRangeMismatch = !ifRangeHeader.isNullOrBlank() && ifRangeHeader.trim() != etag
+        if (supportRange && !ifRangeMismatch && rangeHeader != null && rangeHeader.startsWith("bytes=")) {
+            val parts = rangeHeader.removePrefix("bytes=").split("-")
+            val start = parts[0].toInt()
+            val end = if (parts.size > 1 && parts[1].isNotEmpty()) {
+                minOf(parts[1].toInt(), payload.size - 1)
+            } else {
+                payload.size - 1
+            }
+            val length = end - start + 1
+            range206Counter?.incrementAndGet()
+            respHeaders["Content-Range"] = "bytes $start-$end/${payload.size}"
+            req.sendResponse(206, "Partial Content", respHeaders, length.toLong()) { out ->
+                writePossiblyThrottled(out, payload, start, length, throttleFlag)
+            }
+        } else {
+            req.sendResponse(200, "OK", respHeaders, payload.size.toLong()) { out ->
+                writePossiblyThrottled(out, payload, 0, payload.size, throttleFlag)
+            }
+        }
+    }
+
+    /**
+     * 按块写出响应体，并在限速开启且响应大于 1 字节时短暂休眠以便触发中途暂停/取消。
+     *
+     * Writes response bytes in small chunks with optional sleep throttling for pause/cancel tests.
+     *
+     * @param out 响应体输出流 / Response body [OutputStream].
+     * @param payload 源字节数组 / Source byte array.
+     * @param offset 起始偏移 / Starting offset in [payload].
+     * @param length 写出字节数 / Number of bytes to write.
+     * @param throttleFlag 可选限速开关 / Optional throttling toggle.
+     */
+    private fun writePossiblyThrottled(
+        out: OutputStream,
+        payload: ByteArray,
+        offset: Int,
+        length: Int,
+        throttleFlag: AtomicBoolean?
+    ) {
+        if (throttleFlag == null || length <= 1) {
+            out.write(payload, offset, length)
+            out.flush()
+            return
+        }
+        var pos = offset
+        val endExclusive = offset + length
+        val step = 2048
+        while (pos < endExclusive) {
+            val count = minOf(step, endExclusive - pos)
+            out.write(payload, pos, count)
+            out.flush()
+            pos += count
+            if (throttleFlag.get()) {
+                Thread.sleep(25L)
+            }
+        }
+    }
+
+    /**
+     * 生成确定性测试字节数组。
+     *
+     * Generates a deterministic byte array for checksum verification.
+     *
+     * @param size 字节长度 / Target array size in bytes.
+     * @param seed 伪随机种子 / Deterministic seed multiplier.
+     * @return 生成的字节数组 / Generated byte array.
+     */
+    private fun deterministicBytes(size: Int, seed: Int): ByteArray {
+        return ByteArray(size) { i -> ((i * seed + 17) and 0xFF).toByte() }
+    }
+
+    /**
+     * 计算字节数组的小写 SHA-256 十六进制摘要。
+     *
+     * Computes lowercase hexadecimal SHA-256 digest for [bytes].
+     *
+     * @param bytes 输入字节数组 / Input bytes.
+     * @return 64 位小写十六进制 SHA-256 字符串 / 64-character lowercase hex SHA-256 digest.
+     */
+    private fun sha256Hex(bytes: ByteArray): String {
+        val digest = MessageDigest.getInstance("SHA-256").digest(bytes)
+        return digest.joinToString("") { "%02x".format(it) }
     }
 
     private fun mockStartIntent(): Intent {

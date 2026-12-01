@@ -1,3 +1,7 @@
+## 1.1.1
+
+  - Expanded automated test coverage with Dart v1.1.0 model/enum unit tests (`MultipartDownloadConfig`, `DownloadChunk`, `DownloaderConfig`, `DownloadRequest`, legacy `DownloadTask.fromMap`, and wire enum fallbacks), 7 deterministic Android JUnit 5 local-`HttpServer` multipart tests, and `example/integration_test` local-`HttpServer` parallel multipart, pause/resume, and fallback tests.
+
 ## 1.1.0
 
 - **5-Platform Native Multipart (Chunked) Download Engine**:
@@ -12,7 +16,6 @@
 - **Documentation, Bilingual Comments & Tests**:
   - Added comprehensive Chinese/English bilingual API documentation comments across Dart (`///`), Kotlin (`/** */`), Swift (`///`), and C++ (`/** */`).
   - Updated example dashboard with Multipart Download toggle, Threads Per Task slider, capability chip, and per-chunk progress visualization while preserving all `flutter_driver` keys and assertions.
-  - Verified zero-regression compatibility across existing Dart and Android JUnit 5 test suites.
 
 ## 1.0.10
 
