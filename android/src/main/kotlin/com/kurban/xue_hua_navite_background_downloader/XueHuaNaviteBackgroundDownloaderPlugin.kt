@@ -139,7 +139,7 @@ class XueHuaNaviteBackgroundDownloaderPlugin :
 
     private val tasks = ConcurrentHashMap<String, TaskRecord>()
     private val activeWorkers = ConcurrentHashMap<String, WorkerControl>()
-    private val exitingWorkers = ConcurrentHashMap<String, WorkerControl>()
+    private val exitingWorkers = mutableMapOf<String, MutableSet<WorkerControl>>()
     private val executorLock = Any()
     private var workerPool: ExecutorService = Executors.newCachedThreadPool()
     private var controlExecutor: ExecutorService = Executors.newSingleThreadExecutor()
@@ -306,16 +306,17 @@ class XueHuaNaviteBackgroundDownloaderPlugin :
         }
         eventSink = null
         completePendingPermissionResults(false)
-        synchronized(queueLock) {
-            val controls = activeWorkers.values.toList() + exitingWorkers.values.toList()
+        val controls = synchronized(queueLock) {
+            val list = activeWorkers.values.toList() + exitingWorkers.values.flatten()
             activeWorkers.clear()
             exitingWorkers.clear()
-            for (control in controls) {
-                control.cancel()
-            }
             if (::applicationContext.isInitialized) {
                 updateForegroundServiceState()
             }
+            list
+        }
+        for (control in controls) {
+            control.cancel()
         }
         synchronized(executorLock) {
             controlExecutor.shutdownNow()
@@ -856,8 +857,14 @@ class XueHuaNaviteBackgroundDownloaderPlugin :
         val control = activeWorkers[taskId]
         control?.pause()
         if (control != null) {
-            control.awaitExit(5000L)
-            activeWorkers.remove(taskId, control)
+            val exited = control.awaitExit(5000L)
+            if (exited) {
+                synchronized(queueLock) {
+                    activeWorkers.remove(taskId, control)
+                }
+            } else {
+                retireWorker(taskId, deletePartial = false)
+            }
         }
         val stillPaused = synchronized(record) {
             if (tasks[taskId] !== record || record.status != "paused") {
@@ -1022,11 +1029,6 @@ class XueHuaNaviteBackgroundDownloaderPlugin :
     }
 
     /**
-     * 根据全局任务并发上限调度待执行的排队任务（按任务数而非分片数计数）。
-     *
-     * Schedules queued tasks up to `maxConcurrentTasks` (counted by tasks, not chunks).
-     */
-    /**
      * 将指定任务的活跃工作线程移入退出跟踪表并触发取消，防止旧线程退出前被新线程并发操作同一临时文件。
      *
      * Retires an active worker into [exitingWorkers] and triggers cancellation so a new worker
@@ -1036,25 +1038,47 @@ class XueHuaNaviteBackgroundDownloaderPlugin :
      * @param deletePartial 旧线程退出时是否需要删除 `.part` 与 `.part.meta` / Whether the exiting worker should delete `.part` and `.part.meta` upon exit.
      */
     private fun retireWorker(taskId: String, deletePartial: Boolean) {
-        val active = activeWorkers.remove(taskId)
-        if (active != null) {
-            active.cancel(deletePartial = deletePartial)
-            val previousExiting = exitingWorkers.put(taskId, active)
-            if (previousExiting != null && previousExiting !== active) {
-                previousExiting.cancel(deletePartial = deletePartial)
+        val active: WorkerControl?
+        val existingExiting: List<WorkerControl>
+        synchronized(queueLock) {
+            active = activeWorkers.remove(taskId)
+            existingExiting = exitingWorkers[taskId]?.toList().orEmpty()
+            if (active != null && !active.isExited()) {
+                exitingWorkers.getOrPut(taskId) { mutableSetOf() }.add(active)
             }
-        } else if (deletePartial) {
-            exitingWorkers[taskId]?.cancel(deletePartial = true)
+        }
+        active?.cancel(deletePartial = deletePartial)
+        for (old in existingExiting) {
+            if (old !== active) {
+                old.cancel(deletePartial = deletePartial)
+            }
+        }
+        if (active != null && active.isExited()) {
+            synchronized(queueLock) {
+                val set = exitingWorkers[taskId]
+                if (set != null) {
+                    set.remove(active)
+                    if (set.isEmpty()) {
+                        exitingWorkers.remove(taskId)
+                    }
+                }
+            }
         }
     }
 
+    /**
+     * 根据全局任务并发上限调度待执行的排队任务（按任务数而非分片数计数）。
+     *
+     * Schedules queued tasks up to `maxConcurrentTasks` (counted by tasks, not chunks).
+     */
     internal fun scheduleQueue() {
         synchronized(queueLock) {
             if (isDetached) {
                 updateForegroundServiceState()
                 return
             }
-            val runningCount = activeWorkers.size + exitingWorkers.size
+            val exitingCount = exitingWorkers.values.sumOf { it.size }
+            val runningCount = activeWorkers.size + exitingCount
             val availableSlots = maxConcurrentTasks - runningCount
             if (availableSlots <= 0) {
                 updateForegroundServiceState()
@@ -1209,9 +1233,17 @@ class XueHuaNaviteBackgroundDownloaderPlugin :
                 }
             }
         } finally {
-            activeWorkers.remove(record.taskId, control)
-            exitingWorkers.remove(record.taskId, control)
             control.markExited()
+            synchronized(queueLock) {
+                activeWorkers.remove(record.taskId, control)
+                val exitingSet = exitingWorkers[record.taskId]
+                if (exitingSet != null) {
+                    exitingSet.remove(control)
+                    if (exitingSet.isEmpty()) {
+                        exitingWorkers.remove(record.taskId)
+                    }
+                }
+            }
             if (!isDetached) {
                 scheduleQueue()
             }
@@ -3590,6 +3622,15 @@ class XueHuaNaviteBackgroundDownloaderPlugin :
         fun markExited() {
             exitLatch.countDown()
         }
+
+        /**
+         * 返回工作线程是否已完全退出。
+         *
+         * Returns whether the worker thread and all child chunk workers have exited.
+         *
+         * @return 已退出返回 `true` / `true` if the worker has exited.
+         */
+        fun isExited(): Boolean = exitLatch.count == 0L
 
         /**
          * 阻塞等待任务工作线程退出，最长等待 [timeoutMs] 毫秒。

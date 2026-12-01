@@ -2341,7 +2341,9 @@ public final class XueHuaNaviteBackgroundDownloaderPlugin: NSObject,
           if self.canceledDeletePartialTaskIds.remove(taskId) != nil || self.tasks[taskId] == nil {
             try? FileManager.default.removeItem(at: destURL)
           }
-          self.activeTaskIds.remove(taskId)
+          if self.taskGenerations[taskId] == generation {
+            self.activeTaskIds.remove(taskId)
+          }
           self.scheduleQueueLocked()
           return
         }
@@ -3113,6 +3115,12 @@ private final class ActiveTransfer {
   /// 创建单流传输状态对象。
   ///
   /// Creates an [ActiveTransfer] tracker.
+  ///
+  /// - Parameters:
+  ///   - taskId: 任务 ID / Task identifier.
+  ///   - dataTask: 底层数据任务 / Underlying `URLSessionDataTask`.
+  ///   - requestedOffset: 断点续传起始偏移 / Requested resume offset.
+  ///   - taskThrottle: 可选单任务限速器 / Optional per-task throttle.
   init(
     taskId: String,
     dataTask: URLSessionDataTask,

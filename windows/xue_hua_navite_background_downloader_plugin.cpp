@@ -2489,7 +2489,7 @@ void XueHuaNaviteBackgroundDownloaderPlugin::RunDownloadWorker(
             it->second.active_chunk_count = 0;
             it->second.downloaded_bytes = sum_downloaded;
             if (it->second.total_bytes > 0) {
-              it->second.progress = std::min(
+              it->second.progress = (std::min)(
                   1.0, static_cast<double>(sum_downloaded) /
                            static_cast<double>(it->second.total_bytes));
             }

@@ -2361,7 +2361,9 @@ public final class XueHuaNaviteBackgroundDownloaderPlugin: NSObject,
           if self.canceledDeletePartialTaskIds.remove(taskId) != nil || self.tasks[taskId] == nil {
             try? FileManager.default.removeItem(at: destURL)
           }
-          self.activeTaskIds.remove(taskId)
+          if self.taskGenerations[taskId] == generation {
+            self.activeTaskIds.remove(taskId)
+          }
           self.scheduleQueueLocked()
           return
         }
