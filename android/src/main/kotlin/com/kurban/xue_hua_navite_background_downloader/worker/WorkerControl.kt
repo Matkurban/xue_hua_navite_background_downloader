@@ -20,6 +20,12 @@ internal class WorkerControl(
     private val exitLatch = CountDownLatch(1)
     @Volatile
     var future: Future<*>? = null
+        set(value) {
+            field = value
+            if (value != null && stopped.get()) {
+                runCatching { value.cancel(true) }
+            }
+        }
     private val connections = CopyOnWriteArrayList<HttpURLConnection>()
     private val subFutures = CopyOnWriteArrayList<Future<*>>()
 

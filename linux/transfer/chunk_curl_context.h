@@ -6,6 +6,8 @@
 #include <mutex>
 #include <string>
 
+namespace xue_hua_linux_downloader {
+
 class BandwidthLimiter;
 struct ChunkRecord;
 class LinuxDownloaderEngine;
@@ -45,5 +47,7 @@ struct ChunkCurlContext {
   bool saw_valid_content_range = false;
   bool write_failed = false;
 };
+
+}  // namespace xue_hua_linux_downloader
 
 #endif  // FLUTTER_PLUGIN_XUE_HUA_NAVITE_BACKGROUND_DOWNLOADER_TRANSFER_CHUNK_CURL_CONTEXT_H_

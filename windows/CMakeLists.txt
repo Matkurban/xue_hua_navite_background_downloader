@@ -8,20 +8,35 @@ cmake_policy(VERSION 3.14...3.25)
 set(PLUGIN_NAME "xue_hua_navite_background_downloader_plugin")
 
 list(APPEND PLUGIN_SOURCES
+  "concurrency/bandwidth_limiter.cpp"
   "concurrency/bandwidth_limiter.h"
+  "concurrency/connection_permit_pool.cpp"
   "concurrency/connection_permit_pool.h"
   "concurrency/scoped_worker_finish.h"
+  "concurrency/worker_control.cpp"
   "concurrency/worker_control.h"
   "concurrency/worker_thread_entry.h"
+  "http/winhttp_async_request.cpp"
+  "http/winhttp_async_request.h"
+  "models/chunk_record.cpp"
   "models/chunk_record.h"
+  "models/error_record.cpp"
   "models/error_record.h"
+  "models/multipart_config_record.cpp"
   "models/multipart_config_record.h"
+  "models/notification_config_record.cpp"
   "models/notification_config_record.h"
+  "models/sidecar_metadata.cpp"
   "models/sidecar_metadata.h"
+  "models/task_record.cpp"
   "models/task_record.h"
+  "platform/network_cost_checker.cpp"
+  "platform/network_cost_checker.h"
   "platform/pending_notification.h"
   "storage/download_file_helper.cpp"
   "storage/download_file_helper.h"
+  "storage/task_persistence_store.cpp"
+  "storage/task_persistence_store.h"
   "xue_hua_navite_background_downloader_plugin.cpp"
   "xue_hua_navite_background_downloader_plugin.h"
 )
@@ -38,6 +53,8 @@ set_target_properties(${PLUGIN_NAME} PROPERTIES
   CXX_VISIBILITY_PRESET hidden)
 target_compile_definitions(${PLUGIN_NAME} PRIVATE FLUTTER_PLUGIN_IMPL)
 
+target_include_directories(${PLUGIN_NAME} PRIVATE
+  "${CMAKE_CURRENT_SOURCE_DIR}")
 target_include_directories(${PLUGIN_NAME} INTERFACE
   "${CMAKE_CURRENT_SOURCE_DIR}/include")
 target_link_libraries(${PLUGIN_NAME} PRIVATE

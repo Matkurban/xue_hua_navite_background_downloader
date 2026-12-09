@@ -119,6 +119,7 @@ class XueHuaNaviteBackgroundDownloaderPlugin :
     )
     private val taskExecutor = DownloadTaskExecutor(
         tasks = tasks,
+        queueLock = queueLock,
         connectionPool = connectionPool,
         globalBandwidthLimiter = globalBandwidthLimiter,
         httpHelper = httpHelper,
@@ -126,6 +127,7 @@ class XueHuaNaviteBackgroundDownloaderPlugin :
         fileHelper = fileHelper,
         sidecarStore = sidecarStore,
         notificationManager = notificationManager,
+        collectReservedPaths = { collectReservedPaths(it) },
         workerPoolProvider = { getWorkerPool() },
         detachedProvider = { detached.get() },
         multipartConfigProvider = { multipartConfig },
@@ -135,19 +137,25 @@ class XueHuaNaviteBackgroundDownloaderPlugin :
         maxRedirectsProvider = { maxRedirects },
         onTaskUpdate = { emitTaskUpdate(it) },
         onPersist = { persistenceStore.persistTasks(tasks.values) },
-        onFinishWorker = { finishWorker(it) }
+        onFinishWorker = { record, control -> finishWorker(record, control) }
     )
 
     private fun getWorkerPool(): ExecutorService = synchronized(executorLock) {
+        if (detached.get()) {
+            throw IllegalStateException("Plugin is detached from engine")
+        }
         val current = workerPool
         if (current != null && !current.isShutdown) current
         else Executors.newCachedThreadPool().also { workerPool = it }
     }
 
     private fun getControlExecutor(): ExecutorService = synchronized(executorLock) {
+        if (detached.get()) {
+            throw IllegalStateException("Plugin is detached from engine")
+        }
         val current = controlExecutor
         if (current != null && !current.isShutdown) current
-        else Executors.newCachedThreadPool().also { controlExecutor = it }
+        else Executors.newSingleThreadExecutor().also { controlExecutor = it }
     }
 
     internal fun executeControlAsync(result: Result, block: () -> Any?) {
@@ -316,12 +324,12 @@ class XueHuaNaviteBackgroundDownloaderPlugin :
                     maxRedirects = ((args["maxRedirects"] as? Number)?.toInt() ?: 10).coerceIn(0, 30)
                 }
                 notificationManager.ensureNotificationChannel()
-                if (autoResumeOnStartup && startupInterruptedTaskIds.isNotEmpty()) {
+                val idsToProcess = synchronized(queueLock) {
+                    startupInterruptedTaskIds.toList().also { startupInterruptedTaskIds.clear() }
+                }
+                if (autoResumeOnStartup && idsToProcess.isNotEmpty()) {
                     val resumedRecords = mutableListOf<TaskRecord>()
-                    val idsToResume = synchronized(queueLock) {
-                        startupInterruptedTaskIds.toList().also { startupInterruptedTaskIds.clear() }
-                    }
-                    for (id in idsToResume) {
+                    for (id in idsToProcess) {
                         val rec = tasks[id] ?: continue
                         val transitioned = synchronized(rec) {
                             if (rec.status == "paused") {
@@ -416,24 +424,30 @@ class XueHuaNaviteBackgroundDownloaderPlugin :
             "cancel" -> {
                 val taskId = call.argument<String>("taskId") ?: ""
                 val deletePartial = call.argument<Boolean>("deletePartialFile") ?: true
-                val updated = cancelInternal(taskId, deletePartial)
-                scheduleQueue()
-                result.success(updated?.let { synchronized(it) { it.toMap() } })
+                executeControlAsync(result) {
+                    val updated = cancelInternal(taskId, deletePartial)
+                    scheduleQueue()
+                    updated?.let { synchronized(it) { it.toMap() } }
+                }
             }
 
             "retry" -> {
                 val taskId = call.argument<String>("taskId") ?: ""
-                val updated = retryInternal(taskId)
-                scheduleQueue()
-                result.success(updated?.let { synchronized(it) { it.toMap() } })
+                executeControlAsync(result) {
+                    val updated = retryInternal(taskId)
+                    scheduleQueue()
+                    updated?.let { synchronized(it) { it.toMap() } }
+                }
             }
 
             "removeTask" -> {
                 val taskId = call.argument<String>("taskId") ?: ""
                 val deleteFile = call.argument<Boolean>("deleteFile") ?: false
-                val removed = removeTaskInternal(taskId, deleteFile)
-                scheduleQueue()
-                result.success(removed)
+                executeControlAsync(result) {
+                    val removed = removeTaskInternal(taskId, deleteFile)
+                    scheduleQueue()
+                    removed
+                }
             }
 
             "pauseAll" -> {
@@ -442,6 +456,7 @@ class XueHuaNaviteBackgroundDownloaderPlugin :
                     val affected = mutableListOf<Map<String, Any?>>()
                     for (record in tasks.values) {
                         if (group != null && record.group != group) continue
+                        startupInterruptedTaskIds.remove(record.taskId)
                         val status = synchronized(record) { record.status }
                         if (status == "queued" || status == "running") {
                             pauseInternal(record.taskId)?.let { rec ->
@@ -475,18 +490,20 @@ class XueHuaNaviteBackgroundDownloaderPlugin :
             "cancelAll" -> {
                 val group = call.argument<String>("group")
                 val deletePartial = call.argument<Boolean>("deletePartialFiles") ?: true
-                val affected = mutableListOf<Map<String, Any?>>()
-                for (record in tasks.values) {
-                    if (group != null && record.group != group) continue
-                    val status = synchronized(record) { record.status }
-                    if (status == "queued" || status == "running" || status == "paused") {
-                        cancelInternal(record.taskId, deletePartial)?.let { rec ->
-                            affected.add(synchronized(rec) { rec.toMap() })
+                executeControlAsync(result) {
+                    val affected = mutableListOf<Map<String, Any?>>()
+                    for (record in tasks.values) {
+                        if (group != null && record.group != group) continue
+                        val status = synchronized(record) { record.status }
+                        if (status == "queued" || status == "running" || status == "paused") {
+                            cancelInternal(record.taskId, deletePartial)?.let { rec ->
+                                affected.add(synchronized(rec) { rec.toMap() })
+                            }
                         }
                     }
+                    scheduleQueue()
+                    affected
                 }
-                scheduleQueue()
-                result.success(affected)
             }
 
             "clearCompleted" -> {
@@ -594,10 +611,6 @@ class XueHuaNaviteBackgroundDownloaderPlugin :
             ?: fileHelper.inferFileNameFromUrl(url)
         val sanitizedName = fileHelper.sanitizeFileName(rawFileName)
         val conflictResolution = args["conflictResolution"] as? String ?: "overwrite"
-        val destFile = synchronized(queueLock) {
-            val reserved = collectReservedPaths(excludeTaskId = taskId)
-            fileHelper.resolveDestinationFile(saveDirFile, sanitizedName, conflictResolution, reserved)
-        }
 
         val reqHeaders = (args["headers"] as? Map<*, *>)?.entries?.associate {
             it.key.toString() to (it.value?.toString() ?: "")
@@ -632,56 +645,58 @@ class XueHuaNaviteBackgroundDownloaderPlugin :
 
         retireWorker(taskId, deletePartial = true)
 
-        val partFile = File("${destFile.absolutePath}.part")
-        if (partFile.exists()) {
-            runCatching { partFile.delete() }
-        }
-        sidecarStore.deleteSidecarFiles(destFile.absolutePath)
-
         val now = System.currentTimeMillis()
-        val record = TaskRecord(
-            taskId = taskId,
-            url = url,
-            saveDirectory = saveDirFile.absolutePath,
-            fileName = destFile.name,
-            savePath = destFile.absolutePath,
-            status = "queued",
-            group = (args["group"] as? String)?.takeIf { it.isNotBlank() } ?: "default",
-            priority = args["priority"] as? String ?: "normal",
-            conflictResolution = conflictResolution,
-            method = (args["method"] as? String)?.uppercase() ?: "GET",
-            postBody = args["postBody"] as? String,
-            downloadedBytes = 0L,
-            totalBytes = taskExpectedFileSize ?: -1L,
-            progress = 0.0,
-            bytesPerSecond = 0.0,
-            estimatedRemainingMs = -1L,
-            retryCount = 0,
-            maxRetries = ((args["maxRetries"] as? Number)?.toInt() ?: 2).coerceAtLeast(0),
-            supportsResume = args["allowPause"] as? Boolean ?: true,
-            allowPause = args["allowPause"] as? Boolean ?: true,
-            requiresUnmeteredNetwork = args["requiresUnmeteredNetwork"] as? Boolean ?: false,
-            expectedChecksum = (args["expectedChecksum"] as? String)?.takeIf { it.isNotBlank() },
-            checksumAlgorithm = args["checksumAlgorithm"] as? String ?: "sha256",
-            computedChecksum = null,
-            mimeType = null,
-            eTag = null,
-            lastModified = null,
-            error = null,
-            createdAtMs = now,
-            updatedAtMs = now,
-            completedAtMs = null,
-            headers = mergedHeaders,
-            metadata = metadata,
-            notificationConfig = notifConfig,
-            multipartConfig = taskMultipartConfig,
-            maxBytesPerSecond = taskMaxBytesPerSecond,
-            retryBaseDelayMs = taskRetryBaseDelayMs,
-            expectedFileSize = taskExpectedFileSize
-        )
+        val record = synchronized(queueLock) {
+            val reserved = collectReservedPaths(excludeTaskId = taskId)
+            val destFile = fileHelper.resolveDestinationFile(saveDirFile, sanitizedName, conflictResolution, reserved)
+            val partFile = File("${destFile.absolutePath}.part")
+            if (partFile.exists()) {
+                runCatching { partFile.delete() }
+            }
+            sidecarStore.deleteSidecarFiles(destFile.absolutePath)
 
-        synchronized(queueLock) {
-            tasks[taskId] = record
+            val created = TaskRecord(
+                taskId = taskId,
+                url = url,
+                saveDirectory = saveDirFile.absolutePath,
+                fileName = destFile.name,
+                savePath = destFile.absolutePath,
+                status = "queued",
+                group = (args["group"] as? String)?.takeIf { it.isNotBlank() } ?: "default",
+                priority = args["priority"] as? String ?: "normal",
+                conflictResolution = conflictResolution,
+                method = (args["method"] as? String)?.uppercase() ?: "GET",
+                postBody = args["postBody"] as? String,
+                downloadedBytes = 0L,
+                totalBytes = taskExpectedFileSize ?: -1L,
+                progress = 0.0,
+                bytesPerSecond = 0.0,
+                estimatedRemainingMs = -1L,
+                retryCount = 0,
+                maxRetries = ((args["maxRetries"] as? Number)?.toInt() ?: 2).coerceAtLeast(0),
+                supportsResume = args["allowPause"] as? Boolean ?: true,
+                allowPause = args["allowPause"] as? Boolean ?: true,
+                requiresUnmeteredNetwork = args["requiresUnmeteredNetwork"] as? Boolean ?: false,
+                expectedChecksum = (args["expectedChecksum"] as? String)?.takeIf { it.isNotBlank() },
+                checksumAlgorithm = args["checksumAlgorithm"] as? String ?: "sha256",
+                computedChecksum = null,
+                mimeType = null,
+                eTag = null,
+                lastModified = null,
+                error = null,
+                createdAtMs = now,
+                updatedAtMs = now,
+                completedAtMs = null,
+                headers = mergedHeaders,
+                metadata = metadata,
+                notificationConfig = notifConfig,
+                multipartConfig = taskMultipartConfig,
+                maxBytesPerSecond = taskMaxBytesPerSecond,
+                retryBaseDelayMs = taskRetryBaseDelayMs,
+                expectedFileSize = taskExpectedFileSize
+            )
+            tasks[taskId] = created
+            created
         }
         persistenceStore.persistTasks(tasks.values)
         emitTaskUpdate(record)
@@ -694,32 +709,31 @@ class XueHuaNaviteBackgroundDownloaderPlugin :
 
         val worker = synchronized(queueLock) {
             val shouldPause = synchronized(record) {
-                if (record.status == "completed" || record.status == "canceled") {
-                    return null
+                if (record.status != "running" && record.status != "queued") {
+                    return record
                 }
                 if (!record.allowPause) {
                     return record
                 }
-                if (record.status == "paused") {
-                    false
-                } else {
-                    record.status = "paused"
-                    record.bytesPerSecond = 0.0
-                    record.estimatedRemainingMs = -1L
-                    record.activeChunkCount = 0
-                    record.updatedAtMs = System.currentTimeMillis()
-                    true
-                }
+                record.status = "paused"
+                record.bytesPerSecond = 0.0
+                record.estimatedRemainingMs = -1L
+                record.activeChunkCount = 0
+                record.updatedAtMs = System.currentTimeMillis()
+                true
             }
             if (!shouldPause) {
                 return record
             }
-            activeWorkers.remove(taskId)
+            activeWorkers[taskId]
         }
 
         if (worker != null) {
             worker.pause()
             worker.awaitExit(5000L)
+            synchronized(queueLock) {
+                activeWorkers.remove(taskId, worker)
+            }
         }
 
         val currentRecord = tasks[taskId]
@@ -751,10 +765,13 @@ class XueHuaNaviteBackgroundDownloaderPlugin :
     private fun resumeInternal(taskId: String): TaskRecord? {
         startupInterruptedTaskIds.remove(taskId)
         val record = tasks[taskId] ?: return null
-        val staleWorker = synchronized(queueLock) { activeWorkers.remove(taskId) }
+        val staleWorker = synchronized(queueLock) { activeWorkers[taskId] }
         if (staleWorker != null) {
             staleWorker.pause()
             staleWorker.awaitExit(5000L)
+            synchronized(queueLock) {
+                activeWorkers.remove(taskId, staleWorker)
+            }
         }
         synchronized(record) {
             if (record.status != "paused") {
@@ -784,11 +801,14 @@ class XueHuaNaviteBackgroundDownloaderPlugin :
                 record.activeChunkCount = 0
                 record.updatedAtMs = System.currentTimeMillis()
             }
-            activeWorkers.remove(taskId)
+            activeWorkers[taskId]
         }
         if (worker != null) {
             worker.cancel(deletePartial = deletePartialFile)
             worker.awaitExit(5000L)
+            synchronized(queueLock) {
+                activeWorkers.remove(taskId, worker)
+            }
         }
         if (deletePartialFile) {
             val partFile = File("${record.savePath}.part")
@@ -814,17 +834,32 @@ class XueHuaNaviteBackgroundDownloaderPlugin :
 
         retireWorker(taskId, deletePartial = false)
 
-        synchronized(record) {
-            if (record.status != "failed" && record.status != "canceled") {
-                return record
+        synchronized(queueLock) {
+            synchronized(record) {
+                if (record.status != "failed" && record.status != "canceled") {
+                    return record
+                }
+                if (record.conflictResolution == "uniqueName" && File(record.savePath).exists()) {
+                    val reserved = collectReservedPaths(excludeTaskId = taskId)
+                    val newDest = fileHelper.resolveDestinationFile(
+                        File(record.saveDirectory),
+                        fileHelper.sanitizeFileName(record.fileName),
+                        "uniqueName",
+                        reserved
+                    )
+                    record.fileName = newDest.name
+                    record.savePath = newDest.absolutePath
+                }
+                record.status = "queued"
+                record.retryCount = 0
+                record.error = null
+                record.computedChecksum = null
+                record.completedAtMs = null
+                record.bytesPerSecond = 0.0
+                record.estimatedRemainingMs = -1L
+                record.activeChunkCount = 0
+                record.updatedAtMs = System.currentTimeMillis()
             }
-            record.status = "queued"
-            record.retryCount = 0
-            record.error = null
-            record.bytesPerSecond = 0.0
-            record.estimatedRemainingMs = -1L
-            record.activeChunkCount = 0
-            record.updatedAtMs = System.currentTimeMillis()
         }
         persistenceStore.persistTasks(tasks.values)
         emitTaskUpdate(record)
@@ -853,9 +888,12 @@ class XueHuaNaviteBackgroundDownloaderPlugin :
     }
 
     private fun retireWorker(taskId: String, deletePartial: Boolean) {
-        val worker = synchronized(queueLock) { activeWorkers.remove(taskId) } ?: return
+        val worker = synchronized(queueLock) { activeWorkers[taskId] } ?: return
         worker.cancel(deletePartial = deletePartial)
         worker.awaitExit(5000L)
+        synchronized(queueLock) {
+            activeWorkers.remove(taskId, worker)
+        }
     }
 
     internal fun scheduleQueue() {
@@ -917,12 +955,9 @@ class XueHuaNaviteBackgroundDownloaderPlugin :
     internal fun planChunks(totalBytes: Long, config: MultipartConfigRecord): List<ChunkRecord> =
         taskExecutor.planChunks(totalBytes, config)
 
-    private fun finishWorker(record: TaskRecord) {
+    private fun finishWorker(record: TaskRecord, control: WorkerControl) {
         synchronized(queueLock) {
-            val current = activeWorkers[record.taskId]
-            if (current != null && current.isExited()) {
-                activeWorkers.remove(record.taskId)
-            }
+            activeWorkers.remove(record.taskId, control)
         }
         if (detached.get()) {
             return
@@ -975,7 +1010,7 @@ class XueHuaNaviteBackgroundDownloaderPlugin :
     }
 
     private fun priorityLevel(priority: String): Int = when (priority) {
-        "urgent" -> 3
+        "critical" -> 3
         "high" -> 2
         "normal" -> 1
         "low" -> 0
@@ -1029,7 +1064,7 @@ class XueHuaNaviteBackgroundDownloaderPlugin :
         activeWorkers[taskId] = control
         return {
             control.markExited()
-            finishWorker(record)
+            finishWorker(record, control)
         }
     }
 

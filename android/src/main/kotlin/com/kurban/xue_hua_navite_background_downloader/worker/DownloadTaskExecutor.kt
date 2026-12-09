@@ -38,6 +38,7 @@ import kotlin.math.min
  */
 internal class DownloadTaskExecutor(
     private val tasks: ConcurrentHashMap<String, TaskRecord>,
+    private val queueLock: Any,
     private val connectionPool: ConnectionPermitPool,
     private val globalBandwidthLimiter: BandwidthLimiter,
     private val httpHelper: HttpConnectionHelper,
@@ -45,6 +46,7 @@ internal class DownloadTaskExecutor(
     private val fileHelper: DownloadFileHelper,
     private val sidecarStore: SidecarMetadataStore,
     private val notificationManager: DownloadNotificationManager,
+    private val collectReservedPaths: (String) -> Set<String>,
     private val workerPoolProvider: () -> ExecutorService,
     private val detachedProvider: () -> Boolean,
     private val multipartConfigProvider: () -> MultipartConfigRecord,
@@ -54,48 +56,109 @@ internal class DownloadTaskExecutor(
     private val maxRedirectsProvider: () -> Int,
     private val onTaskUpdate: (TaskRecord) -> Unit,
     private val onPersist: () -> Unit,
-    private val onFinishWorker: (TaskRecord) -> Unit
+    private val onFinishWorker: (TaskRecord, WorkerControl) -> Unit
 ) {
     fun executeDownload(record: TaskRecord, control: WorkerControl) {
         try {
             if (control.isStopped()) return
 
-            // 检查目标文件冲突（skip 策略直接完成）
-            val destFile = File(record.savePath)
-            if (record.conflictResolution == "skip" && destFile.exists()) {
-                val size = destFile.length()
-                synchronized(record) {
-                    record.status = "completed"
-                    record.downloadedBytes = size
-                    record.totalBytes = size
-                    record.progress = 1.0
-                    record.bytesPerSecond = 0.0
-                    record.estimatedRemainingMs = 0L
-                    record.completedAtMs = System.currentTimeMillis()
-                    record.updatedAtMs = System.currentTimeMillis()
-                    record.error = null
+            // Worker 阶段冲突策略处理（uniqueName 重检、fail、skip）
+            if (record.conflictResolution == "uniqueName") {
+                var pathUpdated = false
+                synchronized(queueLock) {
+                    val currentDest = File(record.savePath)
+                    if (currentDest.exists()) {
+                        val reserved = collectReservedPaths(record.taskId)
+                        val newDest = fileHelper.resolveDestinationFile(
+                            File(record.saveDirectory),
+                            fileHelper.sanitizeFileName(record.fileName),
+                            "uniqueName",
+                            reserved
+                        )
+                        synchronized(record) {
+                            record.fileName = newDest.name
+                            record.savePath = newDest.absolutePath
+                            record.updatedAtMs = System.currentTimeMillis()
+                        }
+                        pathUpdated = true
+                    }
                 }
-                onPersist()
-                onTaskUpdate(record)
-                notificationManager.updateTaskNotification(record)
+                if (pathUpdated) {
+                    onPersist()
+                    onTaskUpdate(record)
+                }
+            }
+
+            val destFile = File(record.savePath)
+            if (record.conflictResolution == "fail" && destFile.exists()) {
+                failTask(
+                    record = record,
+                    code = "file_exists",
+                    message = "Destination file already exists: ${destFile.absolutePath}",
+                    httpStatusCode = null,
+                    recoverable = false,
+                    control = control
+                )
                 return
             }
 
-            if (record.requiresUnmeteredNetwork && !networkChecker.isUnmeteredNetworkAvailable()) {
-                failTask(
-                    record = record,
-                    code = "network_constraint",
-                    message = "Task requires an unmetered (Wi-Fi/Ethernet) network",
-                    httpStatusCode = null,
-                    recoverable = true
-                )
+            if (record.conflictResolution == "skip" && destFile.exists()) {
+                val size = destFile.length()
+                val completed = synchronized(record) {
+                    if (control.isStopped() || tasks[record.taskId] !== record || record.status != "running") {
+                        false
+                    } else {
+                        record.status = "completed"
+                        record.downloadedBytes = size
+                        record.totalBytes = size
+                        record.progress = 1.0
+                        record.bytesPerSecond = 0.0
+                        record.estimatedRemainingMs = 0L
+                        record.completedAtMs = System.currentTimeMillis()
+                        record.updatedAtMs = System.currentTimeMillis()
+                        record.error = null
+                        true
+                    }
+                }
+                if (completed) {
+                    onPersist()
+                    onTaskUpdate(record)
+                    notificationManager.updateTaskNotification(record)
+                }
                 return
+            }
+
+            val upfrontExpectedSize = record.expectedFileSize
+            if (checkDiskSpaceProvider() && upfrontExpectedSize != null && upfrontExpectedSize > 0L) {
+                val existingPart = File("${record.savePath}.part")
+                val existingBytes = if (existingPart.exists()) existingPart.length() else 0L
+                val required = max(0L, upfrontExpectedSize - existingBytes)
+                if (!fileHelper.hasEnoughDiskSpace(File(record.saveDirectory), required)) {
+                    failTask(
+                        record = record,
+                        code = "insufficient_storage",
+                        message = "Insufficient disk space: required $required bytes",
+                        httpStatusCode = null,
+                        recoverable = false,
+                        control = control
+                    )
+                    return
+                }
             }
 
             var attempt = synchronized(record) { record.retryCount }
             val maxRetries = record.maxRetries
             while (!control.isStopped()) {
-                val outcome = performDownloadAttempt(record, control)
+                val outcome = if (record.requiresUnmeteredNetwork && !networkChecker.isUnmeteredNetworkAvailable()) {
+                    AttemptOutcome(
+                        completed = false,
+                        recoverable = true,
+                        errorCode = "unmetered_network_required",
+                        errorMessage = "Task requires an unmetered (Wi-Fi/Ethernet) network"
+                    )
+                } else {
+                    performDownloadAttempt(record, control)
+                }
                 if (control.isStopped()) {
                     return
                 }
@@ -108,7 +171,8 @@ internal class DownloadTaskExecutor(
                         code = outcome.errorCode ?: "download_failed",
                         message = outcome.errorMessage ?: "Download failed",
                         httpStatusCode = outcome.httpStatus,
-                        recoverable = outcome.recoverable
+                        recoverable = outcome.recoverable,
+                        control = control
                     )
                     return
                 }
@@ -128,13 +192,24 @@ internal class DownloadTaskExecutor(
                     return
                 }
             }
+        } catch (t: Throwable) {
+            if (!control.isStopped()) {
+                failTask(
+                    record = record,
+                    code = "unexpected_error",
+                    message = t.message ?: t.javaClass.simpleName,
+                    httpStatusCode = null,
+                    recoverable = false,
+                    control = control
+                )
+            }
         } finally {
             if (control.shouldDeletePartialOnExit()) {
                 runCatching { File("${record.savePath}.part").delete() }
                 sidecarStore.deleteSidecarFiles(record.savePath)
             }
             control.markExited()
-            onFinishWorker(record)
+            onFinishWorker(record, control)
         }
     }
 
@@ -147,7 +222,7 @@ internal class DownloadTaskExecutor(
         var chunkCount = min(config.threadsPerTask, maxBySize)
         if (config.maxChunkSizeBytes > 0L) {
             val minNeeded = ((totalBytes + config.maxChunkSizeBytes - 1L) / config.maxChunkSizeBytes).toInt()
-            chunkCount = max(chunkCount, minNeeded).coerceAtMost(256)
+            chunkCount = max(chunkCount, minNeeded).coerceAtMost(1024)
         }
         if (chunkCount <= 1) {
             return emptyList()
@@ -261,12 +336,13 @@ internal class DownloadTaskExecutor(
         mp: MultipartConfigRecord
     ): ProbeResult {
         return when (mp.probeStrategy) {
-            "head" -> probeViaHead(record, control, mp)
-            "headThenRange" -> {
-                val headResult = probeViaHead(record, control, mp)
-                if (headResult.action == ProbeAction.USE_MULTIPART ||
-                    headResult.action == ProbeAction.FAIL ||
-                    control.isStopped()
+            "headOnly" -> probeViaHead(record, control, mp, allowRangeFallback = false)
+            "headFirst" -> {
+                val headResult = probeViaHead(record, control, mp, allowRangeFallback = true)
+                if (headResult.action == ProbeAction.USE_MULTIPART || control.isStopped()) {
+                    headResult
+                } else if (headResult.action == ProbeAction.FAIL &&
+                    (headResult.errorCode == "http_error" || headResult.errorCode == "network_error")
                 ) {
                     headResult
                 } else {
@@ -280,7 +356,8 @@ internal class DownloadTaskExecutor(
     private fun probeViaHead(
         record: TaskRecord,
         control: WorkerControl,
-        mp: MultipartConfigRecord
+        mp: MultipartConfigRecord,
+        allowRangeFallback: Boolean
     ): ProbeResult {
         if (!connectionPool.acquire(control, detachedProvider)) {
             return ProbeResult(action = ProbeAction.FAIL, recoverable = true)
@@ -301,8 +378,8 @@ internal class DownloadTaskExecutor(
             }
             val status = conn.responseCode
             if (status !in 200..299) {
-                if (status == 405 || status == 501) {
-                    return if (mp.fallbackToSingleStream) {
+                if (status == 403 || status == 405 || status == 501) {
+                    return if (mp.fallbackToSingleStream || allowRangeFallback) {
                         ProbeResult(action = ProbeAction.FALLBACK_SINGLE_STREAM)
                     } else {
                         ProbeResult(
@@ -492,9 +569,13 @@ internal class DownloadTaskExecutor(
         partFile.parentFile?.mkdirs()
 
         val totalBytes = initialState.totalBytes
+        val chunks = initialState.chunks.map { it.copy() }
+        // RFC 9110 §13.1.5: 禁止将弱 ETag 发送至 If-Range
+        val validator = httpHelper.selectIfRangeValidator(initialState.eTag, initialState.lastModified)
+        val initialDownloaded = chunks.sumOf { it.downloadedBytes }
+
         if (checkDiskSpaceProvider() && totalBytes > 0L) {
-            val existingLen = if (partFile.exists()) partFile.length() else 0L
-            val required = max(0L, totalBytes - existingLen)
+            val required = max(0L, totalBytes - initialDownloaded)
             if (!fileHelper.hasEnoughDiskSpace(File(record.saveDirectory), required)) {
                 return AttemptOutcome(
                     completed = false,
@@ -505,7 +586,19 @@ internal class DownloadTaskExecutor(
             }
         }
 
-        if (mp.preallocateFile && (!partFile.exists() || partFile.length() < totalBytes)) {
+        val currentState = SidecarMetadata(
+            version = 1,
+            url = record.url,
+            totalBytes = totalBytes,
+            eTag = initialState.eTag,
+            lastModified = initialState.lastModified,
+            chunks = chunks
+        )
+        sidecarStore.writeSidecarMetadata(record.savePath, currentState)
+
+        val needsPreallocate = mp.preallocateFile && (!partFile.exists() || partFile.length() < totalBytes)
+        val needsTruncate = partFile.exists() && partFile.length() > totalBytes
+        if (needsPreallocate || needsTruncate) {
             try {
                 RandomAccessFile(partFile, "rw").use { raf ->
                     raf.setLength(totalBytes)
@@ -515,15 +608,10 @@ internal class DownloadTaskExecutor(
                     completed = false,
                     recoverable = false,
                     errorCode = "disk_error",
-                    errorMessage = "Failed to preallocate file: ${e.message}"
+                    errorMessage = "Failed to adjust partial file size: ${e.message}"
                 )
             }
         }
-
-        val chunks = initialState.chunks.map { it.copy() }
-        // RFC 9110 §13.1.5: 禁止将弱 ETag 发送至 If-Range
-        val validator = httpHelper.selectIfRangeValidator(initialState.eTag, initialState.lastModified)
-        val initialDownloaded = chunks.sumOf { it.downloadedBytes }
 
         synchronized(record) {
             record.isMultipart = true
@@ -542,16 +630,6 @@ internal class DownloadTaskExecutor(
             record.lastModified = initialState.lastModified ?: record.lastModified
             record.updatedAtMs = System.currentTimeMillis()
         }
-
-        val currentState = SidecarMetadata(
-            version = 1,
-            url = record.url,
-            totalBytes = totalBytes,
-            eTag = initialState.eTag,
-            lastModified = initialState.lastModified,
-            chunks = chunks
-        )
-        sidecarStore.writeSidecarMetadata(record.savePath, currentState)
         onTaskUpdate(record)
 
         val incompleteQueue = ArrayDeque<ChunkRecord>()
@@ -594,13 +672,21 @@ internal class DownloadTaskExecutor(
                 )
             }
 
-            val subFutures = mutableListOf<Future<*>>()
+            val subFutures = mutableListOf<Triple<Future<*>, AtomicBoolean, AtomicBoolean>>()
             var submittedCount = 0
             try {
                 val channel = raf.channel
 
                 for (workerIdx in 0 until workerCount) {
+                    val started = AtomicBoolean(false)
+                    val countedDown = AtomicBoolean(false)
                     val future = workerPoolProvider().submit {
+                        if (!started.compareAndSet(false, true)) {
+                            if (countedDown.compareAndSet(false, true)) {
+                                workersDoneLatch.countDown()
+                            }
+                            return@submit
+                        }
                         try {
                             while (!control.isStopped() && !abortMultipart.get()) {
                                 val chunk = synchronized(queueMonitor) {
@@ -748,16 +834,31 @@ internal class DownloadTaskExecutor(
                                     record.updatedAtMs = System.currentTimeMillis()
                                 }
                             }
+                        } catch (t: Throwable) {
+                            if (!control.isStopped()) {
+                                firstError.add(
+                                    AttemptOutcome(
+                                        completed = false,
+                                        recoverable = false,
+                                        errorCode = "unexpected_error",
+                                        errorMessage = t.message ?: t.javaClass.simpleName
+                                    )
+                                )
+                                abortMultipart.set(true)
+                                control.disconnectActiveConnections()
+                            }
                         } finally {
-                            workersDoneLatch.countDown()
+                            if (countedDown.compareAndSet(false, true)) {
+                                workersDoneLatch.countDown()
+                            }
                         }
                     }
                     submittedCount++
                     control.registerSubFuture(future)
-                    subFutures.add(future)
+                    subFutures.add(Triple(future, started, countedDown))
                 }
 
-                for (future in subFutures) {
+                for ((future, _, _) in subFutures) {
                     runCatching { future.get() }
                     control.unregisterSubFuture(future)
                 }
@@ -765,6 +866,15 @@ internal class DownloadTaskExecutor(
                 // 补齐未提交的计数（若 submit 抛异常）
                 val unsubmitted = workerCount - submittedCount
                 repeat(unsubmitted) { workersDoneLatch.countDown() }
+
+                // 补齐已取消但尚未开始执行的子任务计数，避免 workersDoneLatch 死等 10s
+                for ((future, started, countedDown) in subFutures) {
+                    if (future.isCancelled && started.compareAndSet(false, true)) {
+                        if (countedDown.compareAndSet(false, true)) {
+                            workersDoneLatch.countDown()
+                        }
+                    }
+                }
 
                 // 关键修复 (AND-1)：等待所有已启动分片线程完全退出，再关闭 raf 和写/删 sidecar
                 var interrupted = false
@@ -785,7 +895,7 @@ internal class DownloadTaskExecutor(
                     Thread.currentThread().interrupt()
                 }
 
-                for (future in subFutures) {
+                for ((future, _, _) in subFutures) {
                     control.unregisterSubFuture(future)
                 }
 
@@ -846,9 +956,21 @@ internal class DownloadTaskExecutor(
                 if (allowResetOnChange) {
                     val freshProbe = probeServerForMultipart(record, control, mp)
                     if (control.isStopped()) {
-                        freshProbe.reusableConnection?.disconnect()
+                        freshProbe.reusableConnection?.let {
+                            control.unregisterConnection(it)
+                            runCatching { it.disconnect() }
+                        }
                         if (freshProbe.holdsConnectionPermit) connectionPool.release()
                         return AttemptOutcome(completed = false, recoverable = true)
+                    }
+                    if (freshProbe.action == ProbeAction.FAIL) {
+                        return AttemptOutcome(
+                            completed = false,
+                            recoverable = freshProbe.recoverable,
+                            errorCode = freshProbe.errorCode ?: "multipart_not_supported",
+                            errorMessage = freshProbe.errorMessage ?: "Re-probe failed after remote file changed",
+                            httpStatus = freshProbe.httpStatus
+                        )
                     }
                     if (freshProbe.action == ProbeAction.USE_MULTIPART) {
                         val newChunks = planChunks(freshProbe.totalBytes, mp)
@@ -899,7 +1021,16 @@ internal class DownloadTaskExecutor(
             return AttemptOutcome(completed = false, recoverable = true)
         }
 
-        return finalizeCompletedPartFile(record, partFile, totalBytes)
+        if (!chunks.all { it.isCompleted }) {
+            return AttemptOutcome(
+                completed = false,
+                recoverable = true,
+                errorCode = "incomplete_chunks",
+                errorMessage = "Multipart download ended with incomplete chunks"
+            )
+        }
+
+        return finalizeCompletedPartFile(record, partFile, totalBytes, control)
     }
 
     private fun downloadSingleChunk(
@@ -1167,14 +1298,63 @@ internal class DownloadTaskExecutor(
             }
 
             val isPartial = status == HttpURLConnection.HTTP_PARTIAL && existingOffset > 0L
-            val acceptRanges = connection.getHeaderField("Accept-Ranges")
-            val supportsRange = isPartial || acceptRanges?.contains("bytes", ignoreCase = true) == true
             val contentLength = connection.contentLengthLong
-            val totalBytes = when {
+            var totalBytes = when {
                 isPartial && contentLength > 0 -> existingOffset + contentLength
                 contentLength > 0 -> contentLength
                 else -> -1L
             }
+            if (isPartial) {
+                val contentRange = httpHelper.parseContentRange(connection.getHeaderField("Content-Range"))
+                if (contentRange != null) {
+                    val (crStart, _, crTotal) = contentRange
+                    if (crStart != existingOffset ||
+                        (crTotal > 0L && contentLength > 0L && existingOffset + contentLength != crTotal)
+                    ) {
+                        runCatching { partFile.delete() }
+                        sidecarStore.deleteSidecarFiles(record.savePath)
+                        synchronized(record) {
+                            record.downloadedBytes = 0L
+                            record.eTag = null
+                            record.lastModified = null
+                        }
+                        return AttemptOutcome(
+                            completed = false,
+                            recoverable = true,
+                            errorCode = "range_mismatch",
+                            errorMessage = "206 Content-Range start $crStart does not match expected offset $existingOffset",
+                            httpStatus = status
+                        )
+                    }
+                    if (crTotal > 0L) {
+                        totalBytes = crTotal
+                    }
+                }
+                val expectedETag = synchronized(record) { record.eTag }
+                val expectedLastMod = synchronized(record) { record.lastModified }
+                val respETag = connection.getHeaderField("ETag")
+                val respLastMod = connection.getHeaderField("Last-Modified")
+                val validatorChanged = (!expectedETag.isNullOrEmpty() && !respETag.isNullOrEmpty() && respETag != expectedETag) ||
+                    (expectedETag.isNullOrEmpty() && !expectedLastMod.isNullOrEmpty() && !respLastMod.isNullOrEmpty() && respLastMod != expectedLastMod)
+                if (validatorChanged) {
+                    runCatching { partFile.delete() }
+                    sidecarStore.deleteSidecarFiles(record.savePath)
+                    synchronized(record) {
+                        record.downloadedBytes = 0L
+                        record.eTag = null
+                        record.lastModified = null
+                    }
+                    return AttemptOutcome(
+                        completed = false,
+                        recoverable = true,
+                        errorCode = "etag_mismatch",
+                        errorMessage = "Remote resource validator changed during single-stream resume",
+                        httpStatus = status
+                    )
+                }
+            }
+            val acceptRanges = connection.getHeaderField("Accept-Ranges")
+            val supportsRange = isPartial || acceptRanges?.contains("bytes", ignoreCase = true) == true
 
             if (checkDiskSpaceProvider() && totalBytes > 0L) {
                 val existingLen = if (isPartial && partFile.exists()) partFile.length() else 0L
@@ -1282,7 +1462,7 @@ internal class DownloadTaskExecutor(
                 )
             }
 
-            return finalizeCompletedPartFile(record, partFile, totalBytes)
+            return finalizeCompletedPartFile(record, partFile, totalBytes, control)
         } catch (e: Exception) {
             if (control.isStopped()) {
                 return AttemptOutcome(completed = false, recoverable = true)
@@ -1311,24 +1491,40 @@ internal class DownloadTaskExecutor(
     private fun finalizeCompletedPartFile(
         record: TaskRecord,
         partFile: File,
-        expectedTotal: Long
+        expectedTotal: Long,
+        control: WorkerControl
     ): AttemptOutcome {
         val reqExpectedSize = record.expectedFileSize
-        if (reqExpectedSize != null && reqExpectedSize > 0L && partFile.length() != reqExpectedSize) {
+        val actualSize = partFile.length()
+        if (reqExpectedSize != null && reqExpectedSize > 0L && actualSize != reqExpectedSize) {
             runCatching { partFile.delete() }
             sidecarStore.deleteSidecarFiles(record.savePath)
             return AttemptOutcome(
                 completed = false,
                 recoverable = false,
-                errorCode = "file_size_mismatch",
-                errorMessage = "Expected file size $reqExpectedSize bytes, got ${partFile.length()} bytes"
+                errorCode = "size_mismatch",
+                errorMessage = "Expected file size $reqExpectedSize bytes, got $actualSize bytes"
             )
         }
 
         var computedHash: String? = null
         if (!record.expectedChecksum.isNullOrBlank()) {
-            computedHash = fileHelper.computeFileHash(partFile, record.checksumAlgorithm)
+            computedHash = try {
+                fileHelper.computeFileHash(partFile, record.checksumAlgorithm)
+            } catch (e: Exception) {
+                runCatching { partFile.delete() }
+                sidecarStore.deleteSidecarFiles(record.savePath)
+                return AttemptOutcome(
+                    completed = false,
+                    recoverable = false,
+                    errorCode = "checksum_error",
+                    errorMessage = e.message ?: "Failed to compute checksum"
+                )
+            }
             if (!computedHash.equals(record.expectedChecksum, ignoreCase = true)) {
+                synchronized(record) {
+                    record.computedChecksum = computedHash
+                }
                 runCatching { partFile.delete() }
                 sidecarStore.deleteSidecarFiles(record.savePath)
                 return AttemptOutcome(
@@ -1338,6 +1534,13 @@ internal class DownloadTaskExecutor(
                     errorMessage = "Expected ${record.checksumAlgorithm}=${record.expectedChecksum}, got $computedHash"
                 )
             }
+        }
+
+        val stillActive = synchronized(record) {
+            !control.isStopped() && tasks[record.taskId] === record && record.status == "running"
+        }
+        if (!stillActive) {
+            return AttemptOutcome(completed = false, recoverable = true)
         }
 
         val destFile = File(record.savePath)
@@ -1355,22 +1558,30 @@ internal class DownloadTaskExecutor(
 
         val finalSize = destFile.length()
         val now = System.currentTimeMillis()
-        synchronized(record) {
-            record.status = "completed"
-            record.downloadedBytes = finalSize
-            record.totalBytes = if (expectedTotal > 0L) expectedTotal else finalSize
-            record.progress = 1.0
-            record.bytesPerSecond = 0.0
-            record.estimatedRemainingMs = 0L
-            record.activeChunkCount = 0
-            record.computedChecksum = computedHash
-            record.error = null
-            record.completedAtMs = now
-            record.updatedAtMs = now
-            for (c in record.chunks) {
-                c.status = "completed"
-                c.downloadedBytes = c.totalBytes
+        val markedCompleted = synchronized(record) {
+            if (control.isStopped() || tasks[record.taskId] !== record || record.status != "running") {
+                false
+            } else {
+                record.status = "completed"
+                record.downloadedBytes = finalSize
+                record.totalBytes = if (expectedTotal > 0L) expectedTotal else finalSize
+                record.progress = 1.0
+                record.bytesPerSecond = 0.0
+                record.estimatedRemainingMs = 0L
+                record.activeChunkCount = 0
+                record.computedChecksum = computedHash
+                record.error = null
+                record.completedAtMs = now
+                record.updatedAtMs = now
+                for (c in record.chunks) {
+                    c.status = "completed"
+                    c.downloadedBytes = c.totalBytes
+                }
+                true
             }
+        }
+        if (!markedCompleted) {
+            return AttemptOutcome(completed = false, recoverable = true)
         }
         onPersist()
         onTaskUpdate(record)
@@ -1383,22 +1594,29 @@ internal class DownloadTaskExecutor(
         code: String,
         message: String,
         httpStatusCode: Int?,
-        recoverable: Boolean
+        recoverable: Boolean,
+        control: WorkerControl
     ) {
         val now = System.currentTimeMillis()
-        synchronized(record) {
-            record.status = "failed"
-            record.bytesPerSecond = 0.0
-            record.estimatedRemainingMs = -1L
-            record.activeChunkCount = 0
-            record.error = ErrorRecord(
-                code = code,
-                message = message,
-                httpStatusCode = httpStatusCode,
-                isRecoverable = recoverable
-            )
-            record.updatedAtMs = now
+        val markedFailed = synchronized(record) {
+            if (control.isStopped() || tasks[record.taskId] !== record || record.status != "running") {
+                false
+            } else {
+                record.status = "failed"
+                record.bytesPerSecond = 0.0
+                record.estimatedRemainingMs = -1L
+                record.activeChunkCount = 0
+                record.error = ErrorRecord(
+                    code = code,
+                    message = message,
+                    httpStatusCode = httpStatusCode,
+                    isRecoverable = recoverable
+                )
+                record.updatedAtMs = now
+                true
+            }
         }
+        if (!markedFailed) return
         onPersist()
         onTaskUpdate(record)
         notificationManager.updateTaskNotification(record)

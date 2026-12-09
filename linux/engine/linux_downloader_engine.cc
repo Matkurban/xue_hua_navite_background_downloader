@@ -1,4 +1,4 @@
-#include "include/xue_hua_navite_background_downloader/xue_hua_navite_background_downloader_plugin.h"
+#include "engine/linux_downloader_engine.h"
 
 #include <fcntl.h>
 #include <flutter_linux/flutter_linux.h>
@@ -6,6 +6,7 @@
 #include <glib.h>
 #include <gtk/gtk.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 #if defined(HAVE_LIBCURL)
@@ -18,6 +19,7 @@
 #include <cerrno>
 #include <chrono>
 #include <condition_variable>
+#include <csignal>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -34,27 +36,42 @@
 #include <thread>
 #include <vector>
 
-#include "engine/linux_downloader_engine.h"
+#include "concurrency/bandwidth_limiter.h"
+#include "concurrency/connection_permit_pool.h"
+#include "concurrency/scoped_worker_finish.h"
+#include "concurrency/worker_stop_control.h"
+#include "concurrency/worker_thread_entry.h"
+#include "include/xue_hua_navite_background_downloader/xue_hua_navite_background_downloader_plugin.h"
+#include "models/chunk_record.h"
+#include "models/linux_task_record.h"
+#include "models/multipart_config_record.h"
+#include "models/sidecar_metadata.h"
 #include "storage/download_file_helper.h"
+#include "storage/task_persistence_store.h"
+#include "transfer/chunk_curl_context.h"
+#include "transfer/probe_header_context.h"
+#include "transfer/single_curl_context.h"
 #include "xue_hua_navite_background_downloader_plugin_private.h"
+
+namespace xue_hua_linux_downloader {
 
 namespace fs = std::filesystem;
 
 namespace {
 
-/**
- * @brief 返回当前毫秒级 Unix 时间戳 / Returns current Unix epoch timestamp in milliseconds.
- * @return 毫秒时间戳 / Epoch timestamp in ms.
- */
 int64_t NowMs() {
   using namespace std::chrono;
   return duration_cast<milliseconds>(system_clock::now().time_since_epoch())
       .count();
 }
 
-/**
- * @brief 将优先级字符串映射为数值等级 / Maps priority wire string to numeric rank.
- */
+int64_t SafeFileSize(const fs::path& path) {
+  std::error_code ec;
+  const auto sz = fs::file_size(path, ec);
+  if (ec) return 0;
+  return static_cast<int64_t>(sz);
+}
+
 int PriorityLevel(const std::string& p) {
   if (p == "critical") return 3;
   if (p == "high") return 2;
@@ -62,36 +79,33 @@ int PriorityLevel(const std::string& p) {
   return 0;
 }
 
-/**
- * @brief 清理文件名中的非法字符与控制字符 / Sanitizes illegal filename and control characters.
- */
 std::string SanitizeFileName(const std::string& name) {
-  return xue_hua_linux_downloader::DownloadFileHelper::SanitizeFileName(
-      name, NowMs());
+  return DownloadFileHelper::SanitizeFileName(name, NowMs());
 }
 
-/**
- * @brief 从 URL 路径推断文件名 / Infers filename from URL path.
- */
 std::string InferFileNameFromUrl(const std::string& url) {
-  return xue_hua_linux_downloader::DownloadFileHelper::InferFileNameFromUrl(
-      url, NowMs());
+  return DownloadFileHelper::InferFileNameFromUrl(url, NowMs());
 }
 
-/**
- * @brief 按冲突策略解析目标路径（uniqueName 避开成品、.part、.part.meta 与并发任务路径） / Resolves destination path.
- */
 fs::path ResolveDestinationPath(const fs::path& dir,
                                 const std::string& file_name,
                                 const std::string& conflict_resolution,
                                 const std::set<std::string>& reserved_paths) {
-  return xue_hua_linux_downloader::DownloadFileHelper::ResolveDestinationPath(
+  return DownloadFileHelper::ResolveDestinationPath(
       dir, file_name, conflict_resolution, reserved_paths, NowMs());
 }
 
-/**
- * @brief 使用 GLib 流式计算文件 MD5 或 SHA-256 哈希 / Computes streaming MD5 or SHA-256 checksum using GLib.
- */
+std::string ReplaceAll(std::string text, const std::string& from,
+                       const std::string& to) {
+  if (from.empty()) return text;
+  size_t pos = 0;
+  while ((pos = text.find(from, pos)) != std::string::npos) {
+    text.replace(pos, from.size(), to);
+    pos += to.size();
+  }
+  return text;
+}
+
 std::string ComputeFileChecksumGlib(const fs::path& path,
                                     const std::string& algorithm) {
   GChecksumType type = (algorithm == "md5" || algorithm == "MD5")
@@ -119,9 +133,6 @@ std::string ComputeFileChecksumGlib(const fs::path& path,
   return result;
 }
 
-/**
- * @brief 获取 Linux 默认下载目录 / Returns default Linux download directory.
- */
 std::string DefaultDownloadDir() {
   const char* dl = g_get_user_special_dir(G_USER_DIRECTORY_DOWNLOAD);
   fs::path base = dl ? fs::path(dl) : fs::temp_directory_path();
@@ -131,17 +142,16 @@ std::string DefaultDownloadDir() {
   return dir.string();
 }
 
-/**
- * @brief 返回主任务存储 TSV 文件路径 / Returns path to `xue_hua_downloader_tasks.tsv`.
- */
 std::string TaskStorePath() {
+  return (fs::path(DefaultDownloadDir()) / "xue_hua_downloader_tasks.json")
+      .string();
+}
+
+std::string LegacyTaskStorePath() {
   return (fs::path(DefaultDownloadDir()) / "xue_hua_downloader_tasks.tsv")
       .string();
 }
 
-/**
- * @brief 检查目标目录可用磁盘空间是否满足需求 / Checks available disk space via std::filesystem::space.
- */
 bool HasEnoughDiskSpace(const std::string& dir_path, int64_t required_bytes) {
   if (required_bytes <= 0) return true;
   std::error_code ec;
@@ -150,9 +160,6 @@ bool HasEnoughDiskSpace(const std::string& dir_path, int64_t required_bytes) {
   return static_cast<int64_t>(sp.available) >= required_bytes;
 }
 
-/**
- * @brief 从 FlValue 映射读取字符串字段 / Reads string value from FlValue map.
- */
 std::string GetFlString(FlValue* map, const char* key,
                         const std::string& fallback = "") {
   if (!map || fl_value_get_type(map) != FL_VALUE_TYPE_MAP) return fallback;
@@ -163,9 +170,6 @@ std::string GetFlString(FlValue* map, const char* key,
   return fallback;
 }
 
-/**
- * @brief 从 FlValue 映射读取布尔字段 / Reads bool value from FlValue map.
- */
 bool GetFlBool(FlValue* map, const char* key, bool fallback = false) {
   if (!map || fl_value_get_type(map) != FL_VALUE_TYPE_MAP) return fallback;
   FlValue* v = fl_value_lookup_string(map, key);
@@ -175,9 +179,6 @@ bool GetFlBool(FlValue* map, const char* key, bool fallback = false) {
   return fallback;
 }
 
-/**
- * @brief 从 FlValue 映射读取 64 位整型字段 / Reads int64 value from FlValue map.
- */
 int64_t GetFlInt(FlValue* map, const char* key, int64_t fallback = 0) {
   if (!map || fl_value_get_type(map) != FL_VALUE_TYPE_MAP) return fallback;
   FlValue* v = fl_value_lookup_string(map, key);
@@ -187,18 +188,12 @@ int64_t GetFlInt(FlValue* map, const char* key, int64_t fallback = 0) {
   return fallback;
 }
 
-/**
- * @brief 检查 FlValue 映射是否包含非空整型字段 / Checks if FlValue map contains an integer key.
- */
 bool HasFlInt(FlValue* map, const char* key) {
   if (!map || fl_value_get_type(map) != FL_VALUE_TYPE_MAP) return false;
   FlValue* v = fl_value_lookup_string(map, key);
   return v && fl_value_get_type(v) == FL_VALUE_TYPE_INT;
 }
 
-/**
- * @brief 将 ASCII 字符串转为小写 / Converts ASCII string to lowercase.
- */
 std::string AsciiLower(std::string value) {
   for (char& ch : value) {
     ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
@@ -206,9 +201,6 @@ std::string AsciiLower(std::string value) {
   return value;
 }
 
-/**
- * @brief 去除字符串首尾空白 / Trims leading and trailing ASCII whitespace.
- */
 std::string Trim(std::string s) {
   while (!s.empty() && std::isspace(static_cast<unsigned char>(s.front()))) {
     s.erase(s.begin());
@@ -219,9 +211,6 @@ std::string Trim(std::string s) {
   return s;
 }
 
-/**
- * @brief 从 FlValue 读取字符串键值对映射 / Reads string-to-string map from FlValue.
- */
 void ReadFlStringMap(FlValue* map, const char* key,
                      std::map<std::string, std::string>* out) {
   if (!map || !out || fl_value_get_type(map) != FL_VALUE_TYPE_MAP) return;
@@ -238,18 +227,8 @@ void ReadFlStringMap(FlValue* map, const char* key,
   }
 }
 
-#include "models/multipart_config_record.h"
-#include "models/chunk_record.h"
-#include "models/sidecar_metadata.h"
-
-/**
- * @brief 规划分片字节区间列表 / Plans contiguous byte ranges for a multipart download task.
- * @param total_bytes 文件总字节数 / Total file size in bytes.
- * @param config 生效的分片配置 / Effective multipart download configuration.
- * @return 按序号递增的分片状态列表 / Ordered vector of planned chunk states.
- */
-[[maybe_unused]] std::vector<ChunkRecord> PlanChunks(int64_t total_bytes,
-                                    const MultipartConfigRecord& config) {
+[[maybe_unused]] std::vector<ChunkRecord> PlanChunks(
+    int64_t total_bytes, const MultipartConfigRecord& config) {
   std::vector<ChunkRecord> out;
   if (total_bytes <= 0) return out;
   int chunk_count = 1;
@@ -291,47 +270,40 @@ void ReadFlStringMap(FlValue* map, const char* key,
   return out;
 }
 
-/**
- * @brief 解析 HTTP Content-Range 响应头（bytes start-end/total） / Parses HTTP Content-Range header (`bytes start-end/total`).
- * @param header Content-Range 响应头值 / Raw Content-Range header value.
- * @param out_start 输出起始字节偏移 / Output start byte offset.
- * @param out_end 输出结束字节偏移 / Output end byte offset.
- * @param out_total 输出总字节数（未知为 -1） / Output total bytes (-1 if `*`).
- * @return 解析成功返回 true / True if parsed successfully.
- */
-bool ParseContentRange(const std::string& header,
-                       int64_t* out_start,
-                       int64_t* out_end,
-                       int64_t* out_total) {
+[[maybe_unused]] bool ParseContentRange(const std::string& header,
+                                        int64_t* out_start,
+                                        int64_t* out_end,
+                                        int64_t* out_total) {
   std::string lower = AsciiLower(header);
   auto bpos = lower.find("bytes");
   if (bpos == std::string::npos) return false;
   size_t pos = bpos + 5;
-  while (pos < lower.size() && std::isspace(static_cast<unsigned char>(lower[pos]))) {
+  while (pos < lower.size() &&
+         std::isspace(static_cast<unsigned char>(lower[pos]))) {
     ++pos;
   }
   auto dash = lower.find('-', pos);
   auto slash = lower.find('/', dash == std::string::npos ? pos : dash + 1);
   if (dash == std::string::npos || slash == std::string::npos) return false;
-  try {
-    int64_t start = std::stoll(lower.substr(pos, dash - pos));
-    int64_t end = std::stoll(lower.substr(dash + 1, slash - dash - 1));
-    std::string tail = Trim(lower.substr(slash + 1));
-    int64_t total = (tail == "*" || tail.empty()) ? -1 : std::stoll(tail);
-    if (out_start) *out_start = start;
-    if (out_end) *out_end = end;
-    if (out_total) *out_total = total;
-    return start >= 0 && end >= start;
-  } catch (...) {
+  int64_t start = -1;
+  int64_t end = -1;
+  int64_t total = -1;
+  if (!DownloadFileHelper::TryParseInt64(lower.substr(pos, dash - pos),
+                                         &start) ||
+      !DownloadFileHelper::TryParseInt64(
+          lower.substr(dash + 1, slash - dash - 1), &end)) {
     return false;
   }
+  std::string tail = Trim(lower.substr(slash + 1));
+  if (tail != "*" && !tail.empty()) {
+    if (!DownloadFileHelper::TryParseInt64(tail, &total)) return false;
+  }
+  if (out_start) *out_start = start;
+  if (out_end) *out_end = end;
+  if (out_total) *out_total = total;
+  return start >= 0 && end >= start;
 }
 
-/**
- * @brief 从 Content-Range 响应头解析文件总字节数 / Parses total bytes from Content-Range header.
- * @param header Content-Range 响应头值 / Raw Content-Range header value.
- * @return 文件总字节数，无法解析返回 -1 / Total bytes or -1.
- */
 [[maybe_unused]] int64_t ParseTotalFromContentRange(const std::string& header) {
   int64_t total = -1;
   if (ParseContentRange(header, nullptr, nullptr, &total) && total > 0) {
@@ -341,18 +313,12 @@ bool ParseContentRange(const std::string& header,
   if (slash == std::string::npos || slash + 1 >= header.size()) return -1;
   std::string tail = Trim(header.substr(slash + 1));
   if (tail == "*" || tail.empty()) return -1;
-  try {
-    return std::stoll(tail);
-  } catch (...) {
-    return -1;
-  }
+  int64_t parsed = -1;
+  return DownloadFileHelper::TryParseInt64(tail, &parsed) ? parsed : -1;
 }
 
-/**
- * @brief 原子写入 .part.meta Sidecar 元数据文件 / Atomically writes `.part.meta` sidecar metadata.
- */
 [[maybe_unused]] void WriteSidecarMetadata(const std::string& save_path,
-                          const SidecarMetadata& meta) {
+                                           const SidecarMetadata& meta) {
   fs::path dest(save_path + ".part.meta");
   fs::path tmp(save_path + ".part.meta.tmp");
   std::ofstream ofs(tmp, std::ios::binary | std::ios::trunc);
@@ -376,9 +342,6 @@ bool ParseContentRange(const std::string& header,
   if (ec) fs::remove(tmp, ec);
 }
 
-/**
- * @brief 读取并解析 .part.meta Sidecar 元数据文件 / Reads and parses `.part.meta` sidecar metadata.
- */
 bool ReadSidecarMetadata(const std::string& save_path, SidecarMetadata* out) {
   if (!out) return false;
   std::ifstream ifs(save_path + ".part.meta");
@@ -390,48 +353,44 @@ bool ReadSidecarMetadata(const std::string& save_path, SidecarMetadata* out) {
   std::string col;
   while (std::getline(ss, col, '\t')) hdr.push_back(col);
   if (hdr.size() < 6) return false;
-  try {
-    SidecarMetadata meta;
-    meta.version = 1;
-    meta.url = hdr[1];
-    meta.total_bytes = std::stoll(hdr[2]);
-    meta.etag = hdr[3];
-    meta.last_modified = hdr[4];
-    while (std::getline(ifs, line)) {
-      if (line.rfind("C\t", 0) != 0) continue;
-      std::vector<std::string> cols;
-      std::stringstream css(line);
-      while (std::getline(css, col, '\t')) cols.push_back(col);
-      if (cols.size() < 7) continue;
-      ChunkRecord c;
-      c.index = std::stoi(cols[1]);
-      c.start_byte = std::stoll(cols[2]);
-      c.end_byte = std::stoll(cols[3]);
-      c.downloaded_bytes = std::stoll(cols[4]);
-      c.status = cols[5];
-      c.retry_count = std::stoi(cols[6]);
-      meta.chunks.push_back(c);
-    }
-    *out = std::move(meta);
-    return true;
-  } catch (...) {
+
+  SidecarMetadata meta;
+  meta.version = 1;
+  meta.url = hdr[1];
+  if (!DownloadFileHelper::TryParseInt64(hdr[2], &meta.total_bytes)) {
     return false;
   }
+  meta.etag = hdr[3];
+  meta.last_modified = hdr[4];
+  while (std::getline(ifs, line)) {
+    if (line.rfind("C\t", 0) != 0) continue;
+    std::vector<std::string> cols;
+    std::stringstream css(line);
+    while (std::getline(css, col, '\t')) cols.push_back(col);
+    if (cols.size() < 7) continue;
+    ChunkRecord c;
+    if (!DownloadFileHelper::TryParseInt(cols[1], &c.index) ||
+        !DownloadFileHelper::TryParseInt64(cols[2], &c.start_byte) ||
+        !DownloadFileHelper::TryParseInt64(cols[3], &c.end_byte) ||
+        !DownloadFileHelper::TryParseInt64(cols[4], &c.downloaded_bytes) ||
+        !DownloadFileHelper::TryParseInt(cols[6], &c.retry_count)) {
+      return false;
+    }
+    c.status = cols[5];
+    meta.chunks.push_back(c);
+  }
+  *out = std::move(meta);
+  return true;
 }
 
-/**
- * @brief 删除 .part.meta 与 .part.meta.tmp 文件 / Deletes `.part.meta` and `.part.meta.tmp`.
- */
 void DeleteSidecarFiles(const std::string& save_path) {
   std::error_code ec;
   fs::remove(save_path + ".part.meta", ec);
   fs::remove(save_path + ".part.meta.tmp", ec);
 }
 
-/**
- * @brief 使用 POSIX pwrite 循环写入完整字节（处理 EINTR 与部分写） / Writes all bytes at offset via POSIX pwrite handling EINTR and partial writes.
- */
-[[maybe_unused]] bool PwriteAll(int fd, const char* data, size_t len, int64_t offset) {
+[[maybe_unused]] bool PwriteAll(int fd, const char* data, size_t len,
+                                int64_t offset) {
   size_t done = 0;
   while (done < len) {
     ssize_t n =
@@ -440,22 +399,17 @@ void DeleteSidecarFiles(const std::string& save_path) {
       if (errno == EINTR) continue;
       return false;
     }
+    if (n == 0) return false;
     done += static_cast<size_t>(n);
   }
   return true;
 }
 
-/**
- * @brief 响应停止标志的可中断短时间片休眠 / Sleeps interruptibly in <=50ms slices.
- * @param delay_ms 目标休眠时长（毫秒） / Target sleep duration in milliseconds.
- * @param stop1 主停止标志（如任务取消或暂停） / Primary stop flag (task cancel or pause).
- * @param stop2 次停止标志（如引擎关闭标志） / Secondary stop flag (engine shutdown).
- * @param stop3 可选第三停止标志（如远端文件变更中止标志） / Optional third stop flag (e.g., remote change abort).
- */
-[[maybe_unused]] void SleepInterruptibly(int64_t delay_ms,
-                        const std::atomic<bool>& stop1,
-                        const std::atomic<bool>& stop2,
-                        const std::atomic<bool>* stop3 = nullptr) {
+[[maybe_unused]] void SleepInterruptibly(
+    int64_t delay_ms,
+    const std::atomic<bool>& stop1,
+    const std::atomic<bool>& stop2,
+    const std::atomic<bool>* stop3 = nullptr) {
   int64_t remaining = delay_ms;
   while (remaining > 0 && !stop1.load() && !stop2.load() &&
          (!stop3 || !stop3->load())) {
@@ -465,15 +419,7 @@ void DeleteSidecarFiles(const std::string& save_path) {
   }
 }
 
-#include "concurrency/connection_permit_pool.h"
-#include "concurrency/bandwidth_limiter.h"
-#include "concurrency/worker_stop_control.h"
-#include "concurrency/worker_thread_entry.h"
-#include "concurrency/scoped_worker_finish.h"
-#include "models/linux_task_record.h"
-#include "transfer/single_curl_context.h"
-#include "transfer/chunk_curl_context.h"
-#include "transfer/probe_header_context.h"
+}  // namespace
 
 /**
  * @brief Linux 平台多线程分片下载核心引擎（基于 libcurl + POSIX pwrite + GLib）。
@@ -482,13 +428,11 @@ void DeleteSidecarFiles(const std::string& save_path) {
  */
 class LinuxDownloaderEngine {
  public:
-  /** @brief 获取引擎进程级单例 / Returns process-wide singleton engine instance. */
   static LinuxDownloaderEngine& Instance() {
     static LinuxDownloaderEngine inst;
     return inst;
   }
 
-  /** @brief 析构引擎，停止所有工作线程并等待 join 完成 / Stops and joins all worker threads on destruction. */
   ~LinuxDownloaderEngine() {
     shutting_down_.store(true);
     std::vector<WorkerThreadEntry> threads_to_join;
@@ -506,7 +450,6 @@ class LinuxDownloaderEngine {
     }
   }
 
-  /** @brief 绑定 Flutter 插件实例并加载持久化任务 / Attaches Flutter plugin and loads persisted tasks. */
   void AttachPlugin(XueHuaNaviteBackgroundDownloaderPlugin* plugin) {
     std::lock_guard<std::mutex> lock(mu_);
     plugin_ = plugin;
@@ -516,7 +459,6 @@ class LinuxDownloaderEngine {
     }
   }
 
-  /** @brief 解绑 Flutter 插件实例 / Detaches Flutter plugin reference. */
   void DetachPlugin(XueHuaNaviteBackgroundDownloaderPlugin* plugin) {
     std::lock_guard<std::mutex> lock(mu_);
     if (plugin_ == plugin) {
@@ -524,7 +466,6 @@ class LinuxDownloaderEngine {
     }
   }
 
-  /** @brief 分发处理来自 Flutter 侧的方法通道调用 / Dispatches incoming method channel calls. */
   FlMethodResponse* HandleCall(const char* method, FlValue* args) {
     std::lock_guard<std::mutex> lock(mu_);
     if (strcmp(method, "configure") == 0) {
@@ -560,23 +501,25 @@ class LinuxDownloaderEngine {
         check_disk_space_ = GetFlBool(args, "checkDiskSpace", true);
         max_redirects_ = std::clamp<int>(
             static_cast<int>(GetFlInt(args, "maxRedirects", 10)), 0, 30);
-        if (auto_resume_ && !startup_interrupted_task_ids_.empty()) {
+        if (!startup_interrupted_task_ids_.empty()) {
           std::set<std::string> interrupted =
               std::move(startup_interrupted_task_ids_);
           startup_interrupted_task_ids_.clear();
-          bool resumed_any = false;
-          const int64_t now = NowMs();
-          for (const auto& id : interrupted) {
-            auto it = tasks_.find(id);
-            if (it != tasks_.end() && it->second.status == "paused") {
-              it->second.status = "queued";
-              it->second.updated_at_ms = now;
-              EmitEventOnMain(it->second);
-              resumed_any = true;
+          if (auto_resume_) {
+            bool resumed_any = false;
+            const int64_t now = NowMs();
+            for (const auto& id : interrupted) {
+              auto it = tasks_.find(id);
+              if (it != tasks_.end() && it->second.status == "paused") {
+                it->second.status = "queued";
+                it->second.updated_at_ms = now;
+                EmitEventOnMain(it->second);
+                resumed_any = true;
+              }
             }
-          }
-          if (resumed_any) {
-            PersistLocked();
+            if (resumed_any) {
+              PersistLocked();
+            }
           }
         }
       }
@@ -664,6 +607,7 @@ class LinuxDownloaderEngine {
       g_autoptr(FlValue) list = fl_value_new_list();
       for (auto& kv : tasks_) {
         if (!group.empty() && kv.second.group != group) continue;
+        startup_interrupted_task_ids_.erase(kv.first);
         if (kv.second.status == "queued" || kv.second.status == "running") {
           if (LinuxTaskRecord* r = PauseLocked(kv.first)) {
             fl_value_append_take(list, r->ToFlValue());
@@ -738,10 +682,18 @@ class LinuxDownloaderEngine {
 
     if (strcmp(method, "getAllTasks") == 0) {
       std::string group = GetFlString(args, "group");
-      g_autoptr(FlValue) list = fl_value_new_list();
+      std::vector<const LinuxTaskRecord*> sorted;
       for (const auto& kv : tasks_) {
         if (!group.empty() && kv.second.group != group) continue;
-        fl_value_append_take(list, kv.second.ToFlValue());
+        sorted.push_back(&kv.second);
+      }
+      std::sort(sorted.begin(), sorted.end(),
+                [](const LinuxTaskRecord* a, const LinuxTaskRecord* b) {
+                  return a->created_at_ms > b->created_at_ms;
+                });
+      g_autoptr(FlValue) list = fl_value_new_list();
+      for (const LinuxTaskRecord* rec : sorted) {
+        fl_value_append_take(list, rec->ToFlValue());
       }
       return FL_METHOD_RESPONSE(fl_method_success_response_new(list));
     }
@@ -749,16 +701,16 @@ class LinuxDownloaderEngine {
     return FL_METHOD_RESPONSE(fl_method_not_implemented_response_new());
   }
 
-  /** @brief 从工作线程更新任务聚合进度并推送事件 / Updates task progress from worker thread. */
-  void UpdateProgressFromWorker(const std::string& task_id,
-                                int64_t current_bytes,
-                                int64_t total_bytes,
-                                double speed_bps,
-                                int64_t remaining_ms,
-                                bool is_multipart,
-                                int chunk_count,
-                                int active_chunk_count,
-                                const std::vector<ChunkRecord>* chunks = nullptr) {
+  void UpdateProgressFromWorker(
+      const std::string& task_id,
+      int64_t current_bytes,
+      int64_t total_bytes,
+      double speed_bps,
+      int64_t remaining_ms,
+      bool is_multipart,
+      int chunk_count,
+      int active_chunk_count,
+      const std::vector<ChunkRecord>* chunks = nullptr) {
     std::lock_guard<std::mutex> lock(mu_);
     auto it = tasks_.find(task_id);
     if (it == tasks_.end() || it->second.status != "running") return;
@@ -781,10 +733,6 @@ class LinuxDownloaderEngine {
   }
 
  private:
-  /**
-   * @brief 同步磁盘进度至任务记录（优先汇总 .part.meta 避免预分配进度虚高） / Syncs progress from disk prioritizing `.part.meta`.
-   * @param r 待同步的任务记录指针 / Pointer to the LinuxTaskRecord to synchronize.
-   */
   void SyncDownloadedBytesFromDiskLocked(LinuxTaskRecord* r) {
     if (!r) return;
     fs::path part(r->save_path + ".part");
@@ -822,7 +770,6 @@ class LinuxDownloaderEngine {
         }
         return;
       }
-      // 损坏或失配的 .part.meta 严禁回退读取预分配 .part 大小，必须清理并归零
       fs::remove(part, ec);
       DeleteSidecarFiles(r->save_path);
       r->downloaded_bytes = 0;
@@ -834,7 +781,7 @@ class LinuxDownloaderEngine {
       r->chunks.clear();
       return;
     }
-    r->downloaded_bytes = static_cast<int64_t>(fs::file_size(part, ec));
+    r->downloaded_bytes = SafeFileSize(part);
     if (r->total_bytes > 0) {
       r->progress = std::clamp(static_cast<double>(r->downloaded_bytes) /
                                    static_cast<double>(r->total_bytes),
@@ -842,11 +789,6 @@ class LinuxDownloaderEngine {
     }
   }
 
-  /**
-   * @brief 在持锁状态下创建或重置下载任务并清理旧临时文件 / Creates or resets a download task under mu_.
-   * @param args Flutter 通道传入的下载请求参数映射 / Download request arguments FlValue map.
-   * @return 创建或重置后的任务快照 / Newly created or reset LinuxTaskRecord snapshot.
-   */
   LinuxTaskRecord CreateTaskLocked(FlValue* args) {
     static std::atomic<uint64_t> seq{1};
     std::string url = GetFlString(args, "url");
@@ -939,6 +881,10 @@ class LinuxDownloaderEngine {
     if (notify && fl_value_get_type(notify) == FL_VALUE_TYPE_MAP) {
       rec.notify_enabled = GetFlBool(notify, "enabled", true);
       rec.notify_title = GetFlString(notify, "title", "");
+      rec.notify_running_body = GetFlString(notify, "runningBody", "");
+      rec.notify_completed_body = GetFlString(notify, "completedBody", "");
+      rec.notify_failed_body = GetFlString(notify, "failedBody", "");
+      rec.notify_show_progress = GetFlBool(notify, "showProgress", true);
     }
     rec.created_at_ms = NowMs();
     rec.updated_at_ms = rec.created_at_ms;
@@ -949,11 +895,6 @@ class LinuxDownloaderEngine {
     return rec;
   }
 
-  /**
-   * @brief 在持锁状态下暂停指定任务 / Pauses a task under mu_.
-   * @param id 目标任务唯一标识符 / Target task identifier.
-   * @return 任务记录指针，不存在时返回 nullptr / Pointer to the updated record, or nullptr if not found.
-   */
   LinuxTaskRecord* PauseLocked(const std::string& id) {
     startup_interrupted_task_ids_.erase(id);
     auto it = tasks_.find(id);
@@ -975,11 +916,6 @@ class LinuxDownloaderEngine {
     return &r;
   }
 
-  /**
-   * @brief 在持锁状态下恢复已暂停或失败的任务 / Resumes a paused or failed task under mu_.
-   * @param id 目标任务唯一标识符 / Target task identifier.
-   * @return 任务记录指针，不存在时返回 nullptr / Pointer to the updated record, or nullptr if not found.
-   */
   LinuxTaskRecord* ResumeLocked(const std::string& id) {
     startup_interrupted_task_ids_.erase(id);
     auto it = tasks_.find(id);
@@ -990,6 +926,8 @@ class LinuxDownloaderEngine {
     r.status = "queued";
     r.error_code.clear();
     r.error_message.clear();
+    r.http_status_code = 0;
+    r.error_recoverable = true;
     r.active_chunk_count = 0;
     r.updated_at_ms = NowMs();
     PersistLocked();
@@ -997,12 +935,6 @@ class LinuxDownloaderEngine {
     return &r;
   }
 
-  /**
-   * @brief 在持锁状态下取消任务并按需删除临时文件 / Cancels a task under mu_.
-   * @param id 目标任务唯一标识符 / Target task identifier.
-   * @param del_partial 是否删除 `.part` 与 `.part.meta` 临时文件 / Whether to delete `.part` and `.part.meta` files.
-   * @return 任务记录指针，不存在时返回 nullptr / Pointer to the updated record, or nullptr if not found.
-   */
   LinuxTaskRecord* CancelLocked(const std::string& id, bool del_partial) {
     startup_interrupted_task_ids_.erase(id);
     auto it = tasks_.find(id);
@@ -1036,22 +968,24 @@ class LinuxDownloaderEngine {
     return &r;
   }
 
-  /**
-   * @brief 在持锁状态下重试任务 / Retries a task under mu_.
-   * @param id 目标任务唯一标识符 / Target task identifier.
-   * @return 任务记录指针，不存在时返回 nullptr / Pointer to the updated record, or nullptr if not found.
-   */
   LinuxTaskRecord* RetryLocked(const std::string& id) {
     startup_interrupted_task_ids_.erase(id);
     auto it = tasks_.find(id);
     if (it == tasks_.end()) return nullptr;
-    auto st = active_stops_.find(id);
-    if (st != active_stops_.end()) {
-      st->second->stopped.store(true);
-    }
     auto& r = it->second;
-    fs::path part(r.save_path + ".part");
+    if (r.status != "failed" && r.status != "canceled") return &r;
+
     std::error_code ec;
+    if (r.conflict_resolution == "uniqueName" &&
+        fs::exists(fs::path(r.save_path), ec)) {
+      fs::path unique = ResolveDestinationPath(
+          fs::path(r.save_directory), r.file_name, "uniqueName",
+          ReservedTaskPathsLocked(id));
+      r.file_name = unique.filename().string();
+      r.save_path = unique.string();
+    }
+
+    fs::path part(r.save_path + ".part");
     if (r.allow_pause && fs::exists(part, ec)) {
       SyncDownloadedBytesFromDiskLocked(&r);
     } else {
@@ -1067,8 +1001,12 @@ class LinuxDownloaderEngine {
     }
     r.status = "queued";
     r.retry_count = 0;
+    r.computed_checksum.clear();
+    r.completed_at_ms = 0;
     r.error_code.clear();
     r.error_message.clear();
+    r.http_status_code = 0;
+    r.error_recoverable = true;
     r.active_chunk_count = 0;
     r.updated_at_ms = NowMs();
     PersistLocked();
@@ -1076,12 +1014,6 @@ class LinuxDownloaderEngine {
     return &r;
   }
 
-  /**
-   * @brief 在持锁状态下移除任务记录并清理文件 / Removes a task record under mu_.
-   * @param id 目标任务唯一标识符 / Target task identifier.
-   * @param del_file 是否同时删除最终目标文件 / Whether to also delete the final downloaded file.
-   * @return 移除成功返回 true，任务不存在返回 false / True if removed, false if not found.
-   */
   bool RemoveLocked(const std::string& id, bool del_file) {
     startup_interrupted_task_ids_.erase(id);
     auto st = active_stops_.find(id);
@@ -1100,7 +1032,6 @@ class LinuxDownloaderEngine {
     return true;
   }
 
-  /** @brief 回收并 join 已退出的工作线程 / Joins and reaps finished worker threads. */
   void ReapFinishedWorkersLocked() {
     for (auto it = worker_threads_.begin(); it != worker_threads_.end();) {
       if (it->finished && it->finished->load() && it->thread.joinable()) {
@@ -1114,11 +1045,6 @@ class LinuxDownloaderEngine {
     }
   }
 
-  /**
-   * @brief 安全移除当前活跃停止控制对象 / Removes active stop control if matching.
-   * @param task_id 目标任务唯一标识符 / Target task identifier.
-   * @param stop_ctrl 当前工作线程持有的停止控制对象 / Stop control owned by the exiting worker.
-   */
   void EraseActiveStopLocked(
       const std::string& task_id,
       const std::shared_ptr<WorkerStopControl>& stop_ctrl) {
@@ -1128,7 +1054,6 @@ class LinuxDownloaderEngine {
     }
   }
 
-  /** @brief 按优先级调度排队中的任务 / Schedules queued tasks by priority up to concurrency limit. */
   void ScheduleQueueLocked() {
     ReapFinishedWorkersLocked();
     if (shutting_down_.load()) return;
@@ -1166,14 +1091,6 @@ class LinuxDownloaderEngine {
     }
   }
 
-  /**
-   * @brief 执行单个任务的完整下载流程（支持 libcurl 多线程分片与无 libcurl 时 CLI 降级）。
-   *
-   * Executes a task's download lifecycle with libcurl multipart chunking or safe CLI fallback.
-   * @param task_id 目标任务唯一标识符 / Target task identifier.
-   * @param stop_ctrl 任务停止与临时文件清理控制对象 / Stop and partial-cleanup control object.
-   * @param finished_flag 线程退出时置为 true 的原子完成标志 / Atomic completion flag set to true on exit.
-   */
   void RunWorker(std::string task_id,
                  std::shared_ptr<WorkerStopControl> stop_ctrl,
                  std::shared_ptr<std::atomic<bool>> finished_flag) {
@@ -1231,12 +1148,21 @@ class LinuxDownloaderEngine {
       ScheduleQueueLocked();
     };
 
+    if (snap.requires_unmetered_network) {
+      GNetworkMonitor* monitor = g_network_monitor_get_default();
+      if (monitor && g_network_monitor_get_network_metered(monitor)) {
+        fail_and_return("unmetered_network_required",
+                        "Unmetered network is required", 0, true);
+        return;
+      }
+    }
+
     if (fs::exists(dest_path, ec)) {
       if (snap.conflict_resolution == "skip") {
         std::lock_guard<std::mutex> lock(mu_);
         auto it = tasks_.find(task_id);
         if (it != tasks_.end() && it->second.status == "running") {
-          const int64_t size = static_cast<int64_t>(fs::file_size(dest_path, ec));
+          const int64_t size = SafeFileSize(dest_path);
           it->second.downloaded_bytes = size;
           it->second.total_bytes = size;
           it->second.progress = 1.0;
@@ -1275,11 +1201,9 @@ class LinuxDownloaderEngine {
 
     if (check_disk && snap.has_expected_file_size &&
         snap.expected_file_size > 0) {
-      int64_t existing =
-          fs::exists(part_path, ec)
-              ? static_cast<int64_t>(fs::file_size(part_path, ec))
-              : 0;
-      int64_t required = std::max<int64_t>(0, snap.expected_file_size - existing);
+      int64_t existing = fs::exists(part_path, ec) ? SafeFileSize(part_path) : 0;
+      int64_t required =
+          std::max<int64_t>(0, snap.expected_file_size - existing);
       if (!HasEnoughDiskSpace(snap.save_directory, required)) {
         fail_and_return("insufficient_storage", "Insufficient disk space", 0,
                         false);
@@ -1304,25 +1228,25 @@ class LinuxDownloaderEngine {
       curl_global_init(CURL_GLOBAL_DEFAULT);
     });
 
-    auto build_header_list = [&](const std::map<std::string, std::string>& extra) {
-      curl_slist* list = nullptr;
-      for (const auto& kv : snap.headers) {
-        if (AsciiLower(kv.first) == "user-agent" ||
-            AsciiLower(kv.first) == "accept-encoding") {
-          continue;
-        }
-        std::string line = kv.first + ": " + kv.second;
-        list = curl_slist_append(list, line.c_str());
-      }
-      for (const auto& kv : extra) {
-        if (AsciiLower(kv.first) == "accept-encoding") continue;
-        std::string line = kv.first + ": " + kv.second;
-        list = curl_slist_append(list, line.c_str());
-      }
-      // 在用户头之后强制设置 Accept-Encoding: identity，避免服务端压缩破坏字节范围
-      list = curl_slist_append(list, "Accept-Encoding: identity");
-      return list;
-    };
+    auto build_header_list =
+        [&](const std::map<std::string, std::string>& extra) {
+          curl_slist* list = nullptr;
+          for (const auto& kv : snap.headers) {
+            if (AsciiLower(kv.first) == "user-agent" ||
+                AsciiLower(kv.first) == "accept-encoding") {
+              continue;
+            }
+            std::string line = kv.first + ": " + kv.second;
+            list = curl_slist_append(list, line.c_str());
+          }
+          for (const auto& kv : extra) {
+            if (AsciiLower(kv.first) == "accept-encoding") continue;
+            std::string line = kv.first + ": " + kv.second;
+            list = curl_slist_append(list, line.c_str());
+          }
+          list = curl_slist_append(list, "Accept-Encoding: identity");
+          return list;
+        };
 
     auto apply_common_curl = [&](CURL* curl, curl_slist* hdrs) {
       curl_easy_setopt(curl, CURLOPT_URL, snap.url.c_str());
@@ -1346,25 +1270,22 @@ class LinuxDownloaderEngine {
         int64_t offset = 0;
         fs::path meta_path(snap.save_path + ".part.meta");
         if (fs::exists(meta_path, ec)) {
-          // 存在 .part.meta 说明 .part 为分片预分配文件，单流必须先删除并从 0 开始
           fs::remove(part_path, ec);
           DeleteSidecarFiles(snap.save_path);
         } else if (snap.allow_pause && fs::exists(part_path, ec)) {
-          offset = static_cast<int64_t>(fs::file_size(part_path, ec));
+          offset = SafeFileSize(part_path);
         }
 
         CURL* curl = curl_easy_init();
         bool single_ok = false;
         bool retry_416 = false;
         if (curl) {
-          std::ofstream ofs(part_path, std::ios::binary |
-                                           (offset > 0 ? std::ios::app
-                                                       : std::ios::trunc));
+          std::ofstream ofs;
           std::map<std::string, std::string> extra;
           if (offset > 0) {
             const std::string validator =
-                xue_hua_linux_downloader::DownloadFileHelper::
-                    SelectIfRangeValidator(snap.etag, snap.last_modified);
+                DownloadFileHelper::SelectIfRangeValidator(snap.etag,
+                                                           snap.last_modified);
             if (!validator.empty()) extra["If-Range"] = validator;
           }
           curl_slist* hdrs = build_header_list(extra);
@@ -1380,8 +1301,78 @@ class LinuxDownloaderEngine {
                              static_cast<curl_off_t>(offset));
           }
 
-          SingleCurlContext sctx{this,   task_id, &ofs,  offset,           interval_ms,
-                         NowMs(), offset,  0.0,   stop_flag,        task_limiter.get()};
+          SingleCurlContext sctx;
+          sctx.engine = this;
+          sctx.task_id = task_id;
+          sctx.part_path = part_path;
+          sctx.ofs = &ofs;
+          sctx.initial_offset = offset;
+          sctx.offset = offset;
+          sctx.range_requested = (offset > 0);
+          sctx.interval_ms = interval_ms;
+          sctx.last_emit_ms = NowMs();
+          sctx.last_bytes = offset;
+          sctx.stop_flag = stop_flag;
+          sctx.task_limiter = task_limiter.get();
+
+          auto header_cb = +[](char* buffer, size_t size, size_t nitems,
+                               void* userdata) -> size_t {
+            auto* c = static_cast<SingleCurlContext*>(userdata);
+            size_t total = size * nitems;
+            std::string line(buffer, total);
+            if (line.rfind("HTTP/", 0) == 0) {
+              std::istringstream iss(line);
+              std::string proto;
+              int st = 0;
+              iss >> proto >> st;
+              c->status_code = st;
+              c->header_ok = true;
+              c->saw_valid_content_range = false;
+              c->content_length = -1;
+              c->expected_total = -1;
+              c->etag.clear();
+              c->last_modified.clear();
+              c->content_type.clear();
+              c->accept_ranges.clear();
+            } else {
+              auto colon = line.find(':');
+              if (colon != std::string::npos) {
+                std::string key = AsciiLower(Trim(line.substr(0, colon)));
+                std::string val = Trim(line.substr(colon + 1));
+                if (key == "etag") {
+                  c->etag = val;
+                } else if (key == "last-modified") {
+                  c->last_modified = val;
+                } else if (key == "content-type") {
+                  c->content_type = val;
+                } else if (key == "accept-ranges") {
+                  c->accept_ranges = AsciiLower(val);
+                } else if (key == "content-length") {
+                  int64_t cl = -1;
+                  if (DownloadFileHelper::TryParseInt64(val, &cl) && cl >= 0) {
+                    c->content_length = cl;
+                    if (c->status_code == 200) {
+                      c->expected_total = cl;
+                    }
+                  }
+                } else if (key == "content-range" && c->status_code == 206) {
+                  int64_t cr_start = -1;
+                  int64_t cr_end = -1;
+                  int64_t cr_total = -1;
+                  if (ParseContentRange(val, &cr_start, &cr_end, &cr_total) &&
+                      cr_start == c->initial_offset) {
+                    c->saw_valid_content_range = true;
+                    if (cr_total > 0) {
+                      c->expected_total = cr_total;
+                    }
+                  } else {
+                    c->header_ok = false;
+                  }
+                }
+              }
+            }
+            return total;
+          };
 
           auto write_cb = +[](char* ptr, size_t size, size_t nmemb,
                               void* userdata) -> size_t {
@@ -1389,17 +1380,47 @@ class LinuxDownloaderEngine {
             if (c->stop_flag->load() || c->engine->shutting_down_.load()) {
               return 0;
             }
+            if (c->status_code < 200 || c->status_code >= 300) {
+              return size * nmemb;
+            }
+            if (!c->stream_opened) {
+              if (c->range_requested && c->status_code == 206) {
+                if (!c->header_ok || !c->saw_valid_content_range) {
+                  c->header_ok = false;
+                  return 0;
+                }
+                c->ofs->open(c->part_path, std::ios::binary | std::ios::app);
+              } else {
+                if (c->range_requested) {
+                  c->server_restarted = true;
+                  c->offset = 0;
+                  c->last_bytes = 0;
+                }
+                c->ofs->open(c->part_path, std::ios::binary | std::ios::trunc);
+              }
+              if (!c->ofs->is_open()) {
+                c->write_failed = true;
+                return 0;
+              }
+              c->stream_opened = true;
+            }
             size_t total = size * nmemb;
             c->ofs->write(ptr, static_cast<std::streamsize>(total));
+            if (!c->ofs->good()) {
+              c->write_failed = true;
+              return 0;
+            }
             c->engine->global_bandwidth_limiter_.Consume(
                 static_cast<int64_t>(total), *c->stop_flag,
                 c->engine->shutting_down_);
             if (c->task_limiter) {
-              c->task_limiter->Consume(static_cast<int64_t>(total), *c->stop_flag,
+              c->task_limiter->Consume(static_cast<int64_t>(total),
+                                       *c->stop_flag,
                                        c->engine->shutting_down_);
             }
             return total;
           };
+
           auto xfer_cb = +[](void* clientp, curl_off_t dltotal, curl_off_t dlnow,
                              curl_off_t, curl_off_t) -> int {
             auto* c = static_cast<SingleCurlContext*>(clientp);
@@ -1410,10 +1431,13 @@ class LinuxDownloaderEngine {
             int64_t elapsed = now - c->last_emit_ms;
             if (elapsed >= c->interval_ms) {
               int64_t cur = c->offset + static_cast<int64_t>(dlnow);
-              int64_t tot = dltotal > 0
-                                ? (c->offset + static_cast<int64_t>(dltotal))
-                                : -1;
-              int64_t delta = cur - c->last_bytes;
+              int64_t tot =
+                  c->expected_total > 0
+                      ? c->expected_total
+                      : (dltotal > 0
+                             ? (c->offset + static_cast<int64_t>(dltotal))
+                             : -1);
+              int64_t delta = std::max<int64_t>(0, cur - c->last_bytes);
               double inst = elapsed > 0
                                 ? (static_cast<double>(delta) * 1000.0 / elapsed)
                                 : 0.0;
@@ -1433,6 +1457,9 @@ class LinuxDownloaderEngine {
             }
             return 0;
           };
+
+          curl_easy_setopt(curl, CURLOPT_HEADERFUNCTION, header_cb);
+          curl_easy_setopt(curl, CURLOPT_HEADERDATA, &sctx);
           curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, write_cb);
           curl_easy_setopt(curl, CURLOPT_WRITEDATA, &sctx);
           curl_easy_setopt(curl, CURLOPT_NOPROGRESS, 0L);
@@ -1440,11 +1467,58 @@ class LinuxDownloaderEngine {
           curl_easy_setopt(curl, CURLOPT_XFERINFODATA, &sctx);
 
           CURLcode res = curl_easy_perform(curl);
+          if (ofs.is_open()) {
+            ofs.flush();
+            if (!ofs.good()) sctx.write_failed = true;
+            ofs.close();
+          } else if (res == CURLE_OK && sctx.status_code >= 200 &&
+                     sctx.status_code < 300 && !sctx.range_requested) {
+            std::ofstream empty_ofs(part_path,
+                                    std::ios::binary | std::ios::trunc);
+            if (!empty_ofs.is_open()) {
+              sctx.write_failed = true;
+            }
+          }
           long code = 0;
           curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &code);
           http_code = static_cast<int>(code);
-          if (http_code == 416 && offset > 0 && single_try == 0) {
+
+          if (http_code >= 200 && http_code < 300) {
+            if (!sctx.etag.empty()) snap.etag = sctx.etag;
+            if (!sctx.last_modified.empty()) {
+              snap.last_modified = sctx.last_modified;
+            }
+            if (!sctx.content_type.empty()) snap.mime_type = sctx.content_type;
+            const bool srv_resume =
+                snap.allow_pause &&
+                (http_code == 206 ||
+                 sctx.accept_ranges.find("bytes") != std::string::npos);
+            snap.supports_resume = srv_resume;
+            std::lock_guard<std::mutex> lock(mu_);
+            auto it = tasks_.find(task_id);
+            if (it != tasks_.end()) {
+              it->second.etag = snap.etag;
+              it->second.last_modified = snap.last_modified;
+              it->second.mime_type = snap.mime_type;
+              it->second.supports_resume = srv_resume;
+            }
+          }
+
+          if (sctx.write_failed) {
+            err_code = "disk_error";
+            err_msg = "Failed to write partial file";
+            err_recoverable = false;
+          } else if (http_code == 416 && offset > 0 && single_try == 0) {
             retry_416 = true;
+          } else if (sctx.range_requested && http_code == 206 &&
+                     !sctx.header_ok) {
+            if (single_try == 0) {
+              retry_416 = true;
+            } else {
+              err_code = "etag_mismatch";
+              err_msg = "Invalid Content-Range response on resume";
+              err_recoverable = false;
+            }
           } else if (res != CURLE_OK) {
             err_code = "network_error";
             err_msg = curl_easy_strerror(res);
@@ -1455,17 +1529,23 @@ class LinuxDownloaderEngine {
             err_recoverable =
                 (http_code == 408 || http_code == 429 ||
                  (http_code >= 500 && http_code <= 599));
+          } else if (sctx.expected_total > 0 &&
+                     SafeFileSize(part_path) < sctx.expected_total) {
+            err_code = "network_error";
+            err_msg = "Premature EOF before expected content length";
+            err_recoverable = true;
           } else {
             single_ok = true;
           }
           curl_slist_free_all(hdrs);
           curl_easy_cleanup(curl);
-          ofs.close();
         }
         connection_pool_.Release();
         if (retry_416) {
           fs::remove(part_path, ec);
           DeleteSidecarFiles(snap.save_path);
+          snap.etag.clear();
+          snap.last_modified.clear();
           continue;
         }
         return single_ok;
@@ -1474,12 +1554,14 @@ class LinuxDownloaderEngine {
     };
 
     auto run_multipart_curl = [&](SidecarMetadata state,
-                                  bool allow_reset) -> bool {
+                                  bool allow_reset,
+                                  bool is_fresh_start) -> bool {
+      if (is_fresh_start) {
+        fs::remove(part_path, ec);
+      }
       if (check_disk && state.total_bytes > 0) {
         int64_t existing =
-            fs::exists(part_path, ec)
-                ? static_cast<int64_t>(fs::file_size(part_path, ec))
-                : 0;
+            fs::exists(part_path, ec) ? SafeFileSize(part_path) : 0;
         int64_t required = std::max<int64_t>(0, state.total_bytes - existing);
         if (!HasEnoughDiskSpace(snap.save_directory, required)) {
           err_code = "insufficient_storage";
@@ -1489,6 +1571,23 @@ class LinuxDownloaderEngine {
         }
       }
 
+      std::deque<int> pending;
+      int64_t initial_dl = 0;
+      for (auto& c : state.chunks) {
+        initial_dl += c.downloaded_bytes;
+        if (!c.IsCompleted()) {
+          if (c.status == "running" || c.status == "failed" ||
+              c.status == "paused") {
+            c.status = "pending";
+          }
+          c.retry_count = 0;
+          pending.push_back(c.index);
+        }
+      }
+      // Write sidecar metadata BEFORE preallocating .part so crashes never leave
+      // a preallocated .part without .part.meta.
+      WriteSidecarMetadata(snap.save_path, state);
+
       int fd = ::open(part_path.c_str(), O_RDWR | O_CREAT, 0644);
       if (fd < 0) {
         err_code = "disk_error";
@@ -1496,29 +1595,24 @@ class LinuxDownloaderEngine {
         err_recoverable = false;
         return false;
       }
-      if (effective_mp.preallocate_file && state.total_bytes > 0) {
+      if (state.total_bytes > 0) {
         struct stat st{};
-        if (::fstat(fd, &st) != 0 || st.st_size < state.total_bytes) {
+        const bool need_resize =
+            (::fstat(fd, &st) != 0) ||
+            (effective_mp.preallocate_file
+                 ? (st.st_size != state.total_bytes)
+                 : (st.st_size > state.total_bytes));
+        if (need_resize) {
           if (::ftruncate(fd, static_cast<off_t>(state.total_bytes)) != 0) {
             ::close(fd);
             err_code = "disk_error";
-            err_msg = "Failed to preallocate file via ftruncate";
+            err_msg = "Failed to resize partial file via ftruncate";
             err_recoverable = false;
             return false;
           }
         }
       }
 
-      std::deque<int> pending;
-      int64_t initial_dl = 0;
-      for (auto& c : state.chunks) {
-        initial_dl += c.downloaded_bytes;
-        if (!c.IsCompleted()) {
-          if (c.status == "running" || c.status == "failed") c.status = "pending";
-          pending.push_back(c.index);
-        }
-      }
-      WriteSidecarMetadata(snap.save_path, state);
       UpdateProgressFromWorker(task_id, initial_dl, state.total_bytes, 0.0, -1,
                                true, static_cast<int>(state.chunks.size()), 0,
                                &state.chunks);
@@ -1587,28 +1681,28 @@ class LinuxDownloaderEngine {
               const int64_t expected_range_start =
                   chunk.start_byte + local_chunk_dl;
               ChunkCurlContext cctx{this,
-                                fd,
-                                &chunk,
-                                chunk_total,
-                                local_chunk_dl,
-                                expected_range_start,
-                                &state,
-                                &effective_mp,
-                                &total_dl,
-                                &active_chunks,
-                                stop_ctrl.get(),
-                                &abort_mp,
-                                &remote_changed,
-                                &mp_mu,
-                                task_id,
-                                snap.save_path,
-                                interval_ms,
-                                &last_emit_ms,
-                                &last_emit_bytes,
-                                &last_meta_ms,
-                                &last_meta_bytes,
-                                &smoothed_speed,
-                                task_limiter.get()};
+                                    fd,
+                                    &chunk,
+                                    chunk_total,
+                                    local_chunk_dl,
+                                    expected_range_start,
+                                    &state,
+                                    &effective_mp,
+                                    &total_dl,
+                                    &active_chunks,
+                                    stop_ctrl.get(),
+                                    &abort_mp,
+                                    &remote_changed,
+                                    &mp_mu,
+                                    task_id,
+                                    snap.save_path,
+                                    interval_ms,
+                                    &last_emit_ms,
+                                    &last_emit_bytes,
+                                    &last_meta_ms,
+                                    &last_meta_bytes,
+                                    &smoothed_speed,
+                                    task_limiter.get()};
 
               CURL* curl = curl_easy_init();
               bool retry_chunk = false;
@@ -1621,9 +1715,8 @@ class LinuxDownloaderEngine {
                 std::map<std::string, std::string> extra;
                 if (effective_mp.validate_range_consistency) {
                   const std::string validator =
-                      xue_hua_linux_downloader::DownloadFileHelper::
-                          SelectIfRangeValidator(state.etag,
-                                                 state.last_modified);
+                      DownloadFileHelper::SelectIfRangeValidator(
+                          state.etag, state.last_modified);
                   if (!validator.empty()) extra["If-Range"] = validator;
                 }
                 curl_slist* hdrs = build_header_list(extra);
@@ -1852,11 +1945,14 @@ class LinuxDownloaderEngine {
                   std::lock_guard<std::mutex> lk(mp_mu);
                   chunk.retry_count = chunk_attempt;
                 }
-                int64_t delay_ms = std::min(
-                    effective_mp.retry_max_delay_ms,
-                    effective_mp.retry_base_delay_ms *
-                        (1LL << std::min(chunk_attempt - 1, 10)));
-                SleepInterruptibly(delay_ms, *stop_flag, shutting_down_,
+                const int shift = std::min(chunk_attempt - 1, 6);
+                const int64_t mult = 1LL << shift;
+                const int64_t base = effective_mp.retry_base_delay_ms;
+                const int64_t capped =
+                    (base > effective_mp.retry_max_delay_ms / mult)
+                        ? effective_mp.retry_max_delay_ms
+                        : (base * mult);
+                SleepInterruptibly(capped, *stop_flag, shutting_down_,
                                    &abort_mp);
               } else {
                 std::lock_guard<std::mutex> lk(mp_mu);
@@ -1891,7 +1987,6 @@ class LinuxDownloaderEngine {
         });
       }
 
-      // 必须等待所有分片线程退出后再关闭 fd / Join all chunk threads before closing fd
       for (auto& t : chunk_threads) {
         if (t.joinable()) t.join();
       }
@@ -1965,9 +2060,8 @@ class LinuxDownloaderEngine {
         if (snap.allow_pause && fs::exists(part_path, ec) &&
             ReadSidecarMetadata(snap.save_path, &resumed) &&
             resumed.IsValidFor(snap.url)) {
-          ok = run_multipart_curl(std::move(resumed), true);
+          ok = run_multipart_curl(std::move(resumed), true, false);
         } else {
-          // 探测服务端 Range 能力 / Probe server Range support
           bool use_mp = false;
           int64_t probed_total = -1;
           std::string probed_etag;
@@ -1977,6 +2071,8 @@ class LinuxDownloaderEngine {
 
           if (effective_mp.probe_strategy == "headFirst" ||
               effective_mp.probe_strategy == "headOnly") {
+            CURLcode head_res = CURLE_FAILED_INIT;
+            long head_code = 0;
             if (connection_pool_.Acquire(*stop_flag, shutting_down_)) {
               CURL* curl = curl_easy_init();
               if (curl) {
@@ -1984,7 +2080,8 @@ class LinuxDownloaderEngine {
                 apply_common_curl(curl, hdrs);
                 curl_easy_setopt(curl, CURLOPT_NOBODY, 1L);
                 ProbeHeaderContext pctx;
-                auto hcb = +[](char* buf, size_t sz, size_t n, void* ud) -> size_t {
+                auto hcb = +[](char* buf, size_t sz, size_t n,
+                               void* ud) -> size_t {
                   auto* p = static_cast<ProbeHeaderContext*>(ud);
                   std::string line(buf, sz * n);
                   if (line.rfind("HTTP/", 0) == 0) {
@@ -1998,21 +2095,27 @@ class LinuxDownloaderEngine {
                   if (colon != std::string::npos) {
                     std::string k = AsciiLower(Trim(line.substr(0, colon)));
                     std::string v = Trim(line.substr(colon + 1));
-                    if (k == "accept-ranges") p->accept_ranges = AsciiLower(v);
-                    else if (k == "etag") p->etag = v;
-                    else if (k == "last-modified") p->last_modified = v;
-                    else if (k == "content-length") {
-                      try { p->content_length = std::stoll(v); } catch (...) {}
+                    if (k == "accept-ranges") {
+                      p->accept_ranges = AsciiLower(v);
+                    } else if (k == "etag") {
+                      p->etag = v;
+                    } else if (k == "last-modified") {
+                      p->last_modified = v;
+                    } else if (k == "content-length") {
+                      int64_t cl = -1;
+                      if (DownloadFileHelper::TryParseInt64(v, &cl)) {
+                        p->content_length = cl;
+                      }
                     }
                   }
                   return sz * n;
                 };
                 curl_easy_setopt(curl, CURLOPT_HEADERFUNCTION, hcb);
                 curl_easy_setopt(curl, CURLOPT_HEADERDATA, &pctx);
-                CURLcode res = curl_easy_perform(curl);
-                long code = 0;
-                curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &code);
-                if (res == CURLE_OK && code >= 200 && code < 300 &&
+                head_res = curl_easy_perform(curl);
+                curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &head_code);
+                if (head_res == CURLE_OK && head_code >= 200 &&
+                    head_code < 300 &&
                     pctx.accept_ranges.find("bytes") != std::string::npos &&
                     pctx.content_length > 0) {
                   use_mp = true;
@@ -2028,9 +2131,22 @@ class LinuxDownloaderEngine {
             if (!use_mp && effective_mp.probe_strategy == "headOnly" &&
                 !effective_mp.fallback_to_single_stream) {
               hard_fail = true;
-              err_code = "multipart_not_supported";
-              err_msg = "Server HEAD probe does not support multipart ranges";
-              err_recoverable = false;
+              if (head_res != CURLE_OK) {
+                err_code = "network_error";
+                err_msg = curl_easy_strerror(head_res);
+                err_recoverable = true;
+              } else if (head_code >= 400) {
+                http_code = static_cast<int>(head_code);
+                err_code = "http_error";
+                err_msg = "HTTP status " + std::to_string(http_code);
+                err_recoverable =
+                    (http_code == 408 || http_code == 429 ||
+                     (http_code >= 500 && http_code <= 599));
+              } else {
+                err_code = "multipart_not_supported";
+                err_msg = "Server HEAD probe does not support multipart ranges";
+                err_recoverable = false;
+              }
             }
           }
 
@@ -2058,7 +2174,8 @@ class LinuxDownloaderEngine {
                 pctx.interval_ms = interval_ms;
                 pctx.last_emit_ms = NowMs();
 
-                auto hcb = +[](char* buf, size_t sz, size_t n, void* ud) -> size_t {
+                auto hcb = +[](char* buf, size_t sz, size_t n,
+                               void* ud) -> size_t {
                   auto* p = static_cast<ProbeHeaderContext*>(ud);
                   std::string line(buf, sz * n);
                   if (line.rfind("HTTP/", 0) == 0) {
@@ -2068,23 +2185,33 @@ class LinuxDownloaderEngine {
                     p->content_range.clear();
                     p->etag.clear();
                     p->last_modified.clear();
+                    p->content_type.clear();
                     p->content_length = -1;
                   } else {
                     auto colon = line.find(':');
                     if (colon != std::string::npos) {
                       std::string k = AsciiLower(Trim(line.substr(0, colon)));
                       std::string v = Trim(line.substr(colon + 1));
-                      if (k == "content-range") p->content_range = v;
-                      else if (k == "etag") p->etag = v;
-                      else if (k == "last-modified") p->last_modified = v;
-                      else if (k == "content-length") {
-                        try { p->content_length = std::stoll(v); } catch (...) {}
+                      if (k == "content-range") {
+                        p->content_range = v;
+                      } else if (k == "etag") {
+                        p->etag = v;
+                      } else if (k == "last-modified") {
+                        p->last_modified = v;
+                      } else if (k == "content-type") {
+                        p->content_type = v;
+                      } else if (k == "content-length") {
+                        int64_t cl = -1;
+                        if (DownloadFileHelper::TryParseInt64(v, &cl)) {
+                          p->content_length = cl;
+                        }
                       }
                     }
                   }
                   return sz * n;
                 };
-                auto wcb = +[](char* ptr, size_t sz, size_t n, void* ud) -> size_t {
+                auto wcb = +[](char* ptr, size_t sz, size_t n,
+                               void* ud) -> size_t {
                   auto* p = static_cast<ProbeHeaderContext*>(ud);
                   if ((p->stop_flag && p->stop_flag->load()) ||
                       (p->engine && p->engine->shutting_down_.load())) {
@@ -2160,7 +2287,11 @@ class LinuxDownloaderEngine {
                 curl_easy_setopt(curl, CURLOPT_WRITEDATA, &pctx);
 
                 CURLcode res = curl_easy_perform(curl);
-                if (reuse_ofs.is_open()) reuse_ofs.close();
+                if (reuse_ofs.is_open()) {
+                  reuse_ofs.flush();
+                  if (!reuse_ofs.good()) pctx.write_error = true;
+                  reuse_ofs.close();
+                }
                 long code = 0;
                 curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &code);
                 http_code = static_cast<int>(code);
@@ -2194,7 +2325,15 @@ class LinuxDownloaderEngine {
                     err_msg = "Server ignored Range header and returned 200";
                     err_recoverable = false;
                   } else if (res == CURLE_OK) {
-                    reused_200_completed = true;
+                    if (pctx.content_length > 0 &&
+                        pctx.downloaded < pctx.content_length) {
+                      hard_fail = true;
+                      err_code = "network_error";
+                      err_msg = "Premature EOF on reused 200 stream";
+                      err_recoverable = true;
+                    } else {
+                      reused_200_completed = true;
+                    }
                   } else {
                     hard_fail = true;
                     err_code = "network_error";
@@ -2240,7 +2379,7 @@ class LinuxDownloaderEngine {
               state.etag = probed_etag;
               state.last_modified = probed_lm;
               state.chunks = std::move(planned);
-              ok = run_multipart_curl(std::move(state), true);
+              ok = run_multipart_curl(std::move(state), true, true);
             } else {
               ok = run_single_stream_curl();
             }
@@ -2263,20 +2402,24 @@ class LinuxDownloaderEngine {
           EmitEventOnMain(it->second);
         }
       }
-      int64_t delay_ms = std::min(
-          effective_mp.retry_max_delay_ms,
-          task_retry_base * (1LL << std::min(attempt, 10)));
+      const int shift = std::min(attempt, 6);
+      const int64_t mult = 1LL << shift;
+      const int64_t delay_ms =
+          (task_retry_base > effective_mp.retry_max_delay_ms / mult)
+              ? effective_mp.retry_max_delay_ms
+              : (task_retry_base * mult);
       SleepInterruptibly(delay_ms, *stop_flag, shutting_down_);
     }
 #else
     (void)interval_ms;
+    (void)effective_mp;
+    (void)task_limiter;
     int64_t offset =
-        (snap.allow_pause && fs::exists(part_path, ec))
-            ? static_cast<int64_t>(fs::file_size(part_path, ec))
-            : 0;
+        (snap.allow_pause && fs::exists(part_path, ec)) ? SafeFileSize(part_path)
+                                                        : 0;
     std::vector<std::string> args_storage;
     args_storage.push_back("curl");
-    args_storage.push_back("-sS");
+    args_storage.push_back("-fsS");
     if (max_redirects > 0) {
       args_storage.push_back("-L");
       args_storage.push_back("--max-redirs");
@@ -2291,6 +2434,19 @@ class LinuxDownloaderEngine {
     if (!user_agent.empty()) {
       args_storage.push_back("--user-agent");
       args_storage.push_back(user_agent);
+    }
+    for (const auto& kv : snap.headers) {
+      if (AsciiLower(kv.first) == "user-agent") continue;
+      args_storage.push_back("-H");
+      args_storage.push_back(kv.first + ": " + kv.second);
+    }
+    if (!snap.method.empty() && snap.method != "GET" && snap.method != "get") {
+      args_storage.push_back("-X");
+      args_storage.push_back(snap.method);
+    }
+    if (!snap.post_body.empty()) {
+      args_storage.push_back("--data-binary");
+      args_storage.push_back(snap.post_body);
     }
     if (offset > 0) {
       args_storage.push_back("-C");
@@ -2308,12 +2464,48 @@ class LinuxDownloaderEngine {
     }
     argv.push_back(nullptr);
 
-    gint wait_status = 0;
-    gboolean spawned = g_spawn_sync(
-        nullptr, argv.data(), nullptr, G_SPAWN_SEARCH_PATH, nullptr, nullptr,
-        nullptr, nullptr, &wait_status, nullptr);
-    ok = (spawned == TRUE) && (wait_status == 0);
-    if (!ok) err_msg = "curl transfer failed";
+    GPid child_pid = 0;
+    GSpawnFlags flags = static_cast<GSpawnFlags>(
+        G_SPAWN_SEARCH_PATH | G_SPAWN_DO_NOT_REAP_CHILD);
+    gboolean spawned = g_spawn_async(nullptr, argv.data(), nullptr, flags,
+                                     nullptr, nullptr, &child_pid, nullptr);
+    if (spawned == TRUE && child_pid > 0) {
+      int wait_status = 0;
+      bool exited = false;
+      while (!exited) {
+        pid_t r = ::waitpid(child_pid, &wait_status, WNOHANG);
+        if (r == child_pid) {
+          exited = true;
+          break;
+        }
+        if (r < 0) {
+          if (errno == EINTR) continue;
+          break;
+        }
+        if (stop_flag->load() || shutting_down_.load()) {
+          ::kill(child_pid, SIGTERM);
+          for (int i = 0; i < 10; ++i) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+            if (::waitpid(child_pid, &wait_status, WNOHANG) == child_pid) {
+              exited = true;
+              break;
+            }
+          }
+          if (!exited) {
+            ::kill(child_pid, SIGKILL);
+            ::waitpid(child_pid, &wait_status, 0);
+          }
+          break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+      }
+      g_spawn_close_pid(child_pid);
+      ok = exited && WIFEXITED(wait_status) && (WEXITSTATUS(wait_status) == 0);
+      if (!ok) err_msg = "curl transfer failed";
+    } else {
+      ok = false;
+      err_msg = "Failed to spawn curl";
+    }
 #endif
 
     if (stop_flag->load() || shutting_down_.load()) {
@@ -2329,9 +2521,7 @@ class LinuxDownloaderEngine {
 
     if (ok && snap.has_expected_file_size && snap.expected_file_size > 0) {
       int64_t actual =
-          fs::exists(part_path, ec)
-              ? static_cast<int64_t>(fs::file_size(part_path, ec))
-              : 0;
+          fs::exists(part_path, ec) ? SafeFileSize(part_path) : 0;
       if (actual != snap.expected_file_size) {
         fs::remove(part_path, ec);
         DeleteSidecarFiles(snap.save_path);
@@ -2410,9 +2600,7 @@ class LinuxDownloaderEngine {
       }
       DeleteSidecarFiles(snap.save_path);
       int64_t final_sz =
-          fs::exists(dest_path, ec)
-              ? static_cast<int64_t>(fs::file_size(dest_path, ec))
-              : 0;
+          fs::exists(dest_path, ec) ? SafeFileSize(dest_path) : 0;
       it->second.downloaded_bytes = final_sz;
       it->second.total_bytes = final_sz;
       it->second.progress = 1.0;
@@ -2442,17 +2630,22 @@ class LinuxDownloaderEngine {
     ScheduleQueueLocked();
   }
 
-  /**
-   * @brief 通过 notify-send 异步发送 Linux 桌面完成或失败通知 / Asynchronously sends a Linux desktop notification via notify-send.
-   * @param rec 触发通知的任务记录快照 / Task record snapshot triggering the notification.
-   */
   void SendDesktopNotificationLocked(const LinuxTaskRecord& rec) {
     if (!enable_notifications_ || !rec.notify_enabled) return;
     std::string title =
         rec.notify_title.empty() ? rec.file_name : rec.notify_title;
-    std::string body = (rec.status == "completed")
-                           ? ("Download complete: " + rec.file_name)
-                           : ("Download failed: " + rec.file_name);
+    std::string body;
+    if (rec.status == "completed") {
+      body = rec.notify_completed_body.empty()
+                 ? ("Download complete: " + rec.file_name)
+                 : ReplaceAll(rec.notify_completed_body, "{fileName}",
+                              rec.file_name);
+    } else {
+      body = rec.notify_failed_body.empty()
+                 ? ("Download failed: " + rec.file_name)
+                 : ReplaceAll(rec.notify_failed_body, "{fileName}",
+                              rec.file_name);
+    }
     gchar* notify_bin = g_find_program_in_path("notify-send");
     if (notify_bin) {
       gchar* argv[] = {notify_bin, const_cast<char*>(title.c_str()),
@@ -2463,26 +2656,18 @@ class LinuxDownloaderEngine {
     }
   }
 
-  /**
-   * @brief 将任务快照序列化并投递至 GTK 主线程派发 / Marshals a task snapshot onto the GTK main loop for EventChannel delivery.
-   * @param rec 待推送的任务记录快照 / Task record snapshot to emit.
-   */
   void EmitEventOnMain(const LinuxTaskRecord& rec) {
     FlValue* val = rec.ToFlValue();
-    g_idle_add(
+    g_idle_add_full(
+        G_PRIORITY_DEFAULT_IDLE,
         +[](gpointer data) -> gboolean {
           FlValue* v = static_cast<FlValue*>(data);
           LinuxDownloaderEngine::Instance().SendEventValue(v);
-          fl_value_unref(v);
           return G_SOURCE_REMOVE;
         },
-        val);
+        val, reinterpret_cast<GDestroyNotify>(fl_value_unref));
   }
 
-  /**
-   * @brief 在 GTK 主线程向已注册的 EventChannel 发送事件载荷 / Sends an FlValue payload to the active Flutter EventChannel on the GTK main thread.
-   * @param v 待发送的 FlValue 事件载荷 / FlValue event payload to send.
-   */
   void SendEventValue(FlValue* v) {
     std::lock_guard<std::mutex> lock(mu_);
     if (plugin_) {
@@ -2491,79 +2676,48 @@ class LinuxDownloaderEngine {
   }
 
   void PersistLocked() {
-    const std::string store_path = TaskStorePath();
-    const fs::path dest_path(store_path);
-    const fs::path tmp_path(store_path + ".tmp");
-    std::ofstream ofs(tmp_path, std::ios::binary | std::ios::trunc);
-    if (!ofs.is_open()) return;
-    for (const auto& kv : tasks_) {
-      const auto& r = kv.second;
-      ofs << r.task_id << "\t" << r.url << "\t" << r.save_directory << "\t"
-          << r.file_name << "\t" << r.save_path << "\t" << r.status << "\t"
-          << r.group << "\t" << r.priority << "\t" << r.downloaded_bytes << "\t"
-          << r.total_bytes << "\t" << r.created_at_ms << "\t" << r.updated_at_ms
-          << "\n";
-    }
-    ofs.flush();
-    const bool write_ok = ofs.good();
-    ofs.close();
-    std::error_code ec;
-    if (!write_ok) {
-      fs::remove(tmp_path, ec);
-      return;
-    }
-    fs::rename(tmp_path, dest_path, ec);
-    if (ec) {
-      fs::remove(tmp_path, ec);
-    }
+    TaskPersistenceStore::SaveTasks(fs::path(TaskStorePath()), tasks_);
   }
 
   void LoadPersistedLocked() {
-    std::ifstream ifs(TaskStorePath());
-    if (!ifs.is_open()) return;
-    std::string line;
-    while (std::getline(ifs, line)) {
-      if (line.empty()) continue;
-      std::stringstream ss(line);
-      std::vector<std::string> cols;
-      std::string col;
-      while (std::getline(ss, col, '\t')) cols.push_back(col);
-      if (cols.size() < 12) continue;
-      try {
-        LinuxTaskRecord r;
-        r.task_id = cols[0];
-        r.url = cols[1];
-        r.save_directory = cols[2];
-        r.file_name = cols[3];
-        r.save_path = cols[4];
-        r.status = cols[5];
-        if (r.status == "running" || r.status == "queued") {
-          if (auto_resume_) {
-            r.status = "queued";
-          } else {
-            r.status = "paused";
-            startup_interrupted_task_ids_.insert(r.task_id);
-          }
-        }
-        r.group = cols[6];
-        r.priority = cols[7];
-        r.downloaded_bytes = std::stoll(cols[8]);
-        r.total_bytes = std::stoll(cols[9]);
-        r.progress = (r.total_bytes > 0)
-                         ? std::clamp(static_cast<double>(r.downloaded_bytes) /
-                                          static_cast<double>(r.total_bytes),
-                                      0.0, 1.0)
-                         : 0.0;
-        r.created_at_ms = std::stoll(cols[10]);
-        r.updated_at_ms = std::stoll(cols[11]);
-        if (r.status != "completed") {
-          SyncDownloadedBytesFromDiskLocked(&r);
-        }
-        tasks_[r.task_id] = r;
-      } catch (const std::exception&) {
-        continue;
-      }
+    std::map<std::string, LinuxTaskRecord> loaded_tasks;
+    bool migrated = false;
+    if (!TaskPersistenceStore::LoadTasks(fs::path(TaskStorePath()),
+                                         fs::path(LegacyTaskStorePath()),
+                                         &loaded_tasks, &migrated)) {
+      return;
     }
+    for (auto& kv : loaded_tasks) {
+      LinuxTaskRecord& r = kv.second;
+      if (r.status == "running" || r.status == "queued") {
+        if (auto_resume_) {
+          r.status = "queued";
+        } else {
+          r.status = "paused";
+          startup_interrupted_task_ids_.insert(r.task_id);
+        }
+      }
+      if (r.status != "completed") {
+        SyncDownloadedBytesFromDiskLocked(&r);
+      }
+      tasks_[r.task_id] = std::move(r);
+    }
+    if (migrated) {
+      PersistLocked();
+    }
+  }
+
+  std::set<std::string> ReservedTaskPathsLocked(
+      const std::string& exclude_id) const {
+    std::set<std::string> reserved;
+    for (const auto& kv : tasks_) {
+      if (kv.first == exclude_id) continue;
+      const std::string& st = kv.second.status;
+      if (st == "completed" || st == "canceled" || st == "failed") continue;
+      reserved.insert(
+          DownloadFileHelper::NormalizePathKey(fs::path(kv.second.save_path)));
+    }
+    return reserved;
   }
 
   std::mutex mu_;
@@ -2587,20 +2741,6 @@ class LinuxDownloaderEngine {
   ConnectionPermitPool connection_pool_{12};
   BandwidthLimiter global_bandwidth_limiter_{0};
 
-  std::set<std::string> ReservedTaskPathsLocked(
-      const std::string& exclude_id) const {
-    std::set<std::string> reserved;
-    for (const auto& kv : tasks_) {
-      if (kv.first == exclude_id) continue;
-      const std::string& st = kv.second.status;
-      if (st == "completed" || st == "canceled" || st == "failed") continue;
-      reserved.insert(
-          xue_hua_linux_downloader::DownloadFileHelper::NormalizePathKey(
-              fs::path(kv.second.save_path)));
-    }
-    return reserved;
-  }
-
   std::map<std::string, LinuxTaskRecord> tasks_;
   std::set<std::string> startup_interrupted_task_ids_;
   std::map<std::string, std::shared_ptr<WorkerStopControl>> active_stops_;
@@ -2608,18 +2748,18 @@ class LinuxDownloaderEngine {
   std::atomic<bool> shutting_down_{false};
 };
 
-}  // namespace
+}  // namespace xue_hua_linux_downloader
 
-
-/**
- * @brief 构建 Linux 平台原生下载能力响应（含 v1.1.0 分片与限速能力） / Builds Linux native capabilities response.
- * @return 包含能力映射的 FlMethodResponse / FlMethodResponse with capabilities map.
- */
 FlMethodResponse* get_capabilities_response() {
   g_autoptr(FlValue) map = fl_value_new_map();
   fl_value_set_string_take(map, "platform", fl_value_new_string("linux"));
+#if defined(HAVE_LIBCURL)
   fl_value_set_string_take(map, "nativeEngine",
                            fl_value_new_string("libcurl + GLib"));
+#else
+  fl_value_set_string_take(map, "nativeEngine",
+                           fl_value_new_string("curl CLI + GLib"));
+#endif
   fl_value_set_string_take(map, "supportsBackgroundExecution",
                            fl_value_new_bool(TRUE));
   fl_value_set_string_take(map, "supportsPauseResume",
@@ -2632,32 +2772,42 @@ FlMethodResponse* get_capabilities_response() {
                            fl_value_new_bool(TRUE));
   fl_value_set_string_take(map, "supportsNetworkConstraints",
                            fl_value_new_bool(TRUE));
-  std::string def_dir = DefaultDownloadDir();
+  std::string def_dir = xue_hua_linux_downloader::DefaultDownloadDir();
   fl_value_set_string_take(map, "defaultDownloadDirectory",
                            fl_value_new_string(def_dir.c_str()));
-  std::string store = TaskStorePath();
+  std::string store = xue_hua_linux_downloader::TaskStorePath();
   fl_value_set_string_take(map, "taskStorePath",
                            fl_value_new_string(store.c_str()));
+#if defined(HAVE_LIBCURL)
   fl_value_set_string_take(map, "supportsMultipartDownload",
                            fl_value_new_bool(TRUE));
   fl_value_set_string_take(map, "maxThreadsPerTask", fl_value_new_int(16));
   fl_value_set_string_take(map, "supportsBandwidthThrottling",
                            fl_value_new_bool(TRUE));
+#else
+  fl_value_set_string_take(map, "supportsMultipartDownload",
+                           fl_value_new_bool(FALSE));
+  fl_value_set_string_take(map, "maxThreadsPerTask", fl_value_new_int(1));
+  fl_value_set_string_take(map, "supportsBandwidthThrottling",
+                           fl_value_new_bool(FALSE));
+#endif
   return FL_METHOD_RESPONSE(fl_method_success_response_new(map));
 }
 
-
 void xue_hua_engine_attach_plugin(
     XueHuaNaviteBackgroundDownloaderPlugin* plugin) {
-  LinuxDownloaderEngine::Instance().AttachPlugin(plugin);
+  xue_hua_linux_downloader::LinuxDownloaderEngine::Instance().AttachPlugin(
+      plugin);
 }
 
 void xue_hua_engine_detach_plugin(
     XueHuaNaviteBackgroundDownloaderPlugin* plugin) {
-  LinuxDownloaderEngine::Instance().DetachPlugin(plugin);
+  xue_hua_linux_downloader::LinuxDownloaderEngine::Instance().DetachPlugin(
+      plugin);
 }
 
 FlMethodResponse* xue_hua_engine_handle_call(const gchar* method,
                                              FlValue* args) {
-  return LinuxDownloaderEngine::Instance().HandleCall(method, args);
+  return xue_hua_linux_downloader::LinuxDownloaderEngine::Instance().HandleCall(
+      method, args);
 }

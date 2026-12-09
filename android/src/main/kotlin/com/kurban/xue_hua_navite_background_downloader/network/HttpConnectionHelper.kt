@@ -3,7 +3,6 @@ package com.kurban.xue_hua_navite_background_downloader.network
 import com.kurban.xue_hua_navite_background_downloader.worker.WorkerControl
 import java.io.IOException
 import java.net.HttpURLConnection
-import java.net.URI
 import java.net.URL
 
 /**
@@ -47,15 +46,16 @@ internal class HttpConnectionHelper(
         var currentBody = postBody
         var redirects = 0
         var stripSensitiveHeaders = false
+        var stripBodyHeaders = false
 
         while (true) {
-            val parsedUri = URI(currentUrl)
-            val scheme = parsedUri.scheme?.lowercase()
+            val parsedUrl = URL(currentUrl)
+            val scheme = parsedUrl.protocol.lowercase()
             if (scheme != "http" && scheme != "https") {
-                throw IOException("Unsupported URL scheme: ${parsedUri.scheme}")
+                throw IOException("Unsupported URL scheme: ${parsedUrl.protocol}")
             }
 
-            val conn = URL(currentUrl).openConnection() as HttpURLConnection
+            val conn = parsedUrl.openConnection() as HttpURLConnection
             conn.instanceFollowRedirects = false
             conn.connectTimeout = connectTimeoutProvider()
             conn.readTimeout = readTimeoutProvider()
@@ -64,41 +64,52 @@ internal class HttpConnectionHelper(
             conn.setRequestProperty("User-Agent", userAgentProvider() ?: defaultUserAgent)
 
             for ((k, v) in headers) {
-                if (stripSensitiveHeaders && isSensitiveHeader(k)) {
-                    continue
-                }
+                if (stripSensitiveHeaders && isSensitiveHeader(k)) continue
+                if (stripBodyHeaders && isBodyHeader(k)) continue
                 conn.setRequestProperty(k, v)
             }
             for ((k, v) in extraHeaders) {
-                if (stripSensitiveHeaders && isSensitiveHeader(k)) {
-                    continue
-                }
+                if (stripSensitiveHeaders && isSensitiveHeader(k)) continue
+                if (stripBodyHeaders && isBodyHeader(k)) continue
                 conn.setRequestProperty(k, v)
             }
 
             control.registerConnection(conn)
 
-            if (currentMethod == "POST" && currentBody != null) {
-                conn.doOutput = true
-                conn.outputStream.use { out ->
-                    out.write(currentBody.toByteArray(Charsets.UTF_8))
+            val status = try {
+                if (currentMethod == "POST" && currentBody != null) {
+                    conn.doOutput = true
+                    conn.outputStream.use { out ->
+                        out.write(currentBody.toByteArray(Charsets.UTF_8))
+                    }
                 }
+                conn.responseCode
+            } catch (t: Throwable) {
+                control.unregisterConnection(conn)
+                runCatching { conn.disconnect() }
+                throw t
             }
 
-            val status = conn.responseCode
             if (status in listOf(301, 302, 303, 307, 308)) {
                 val location = conn.getHeaderField("Location")
                 if (!location.isNullOrEmpty() && redirects < maxRedirects) {
-                    val nextUri = parsedUri.resolve(location)
-                    if (!isSameOrigin(parsedUri, nextUri)) {
+                    val nextUrl = try {
+                        URL(parsedUrl, location)
+                    } catch (t: Throwable) {
+                        control.unregisterConnection(conn)
+                        runCatching { conn.disconnect() }
+                        throw t
+                    }
+                    if (!isSameOrigin(parsedUrl, nextUrl)) {
                         stripSensitiveHeaders = true
                     }
                     control.unregisterConnection(conn)
                     runCatching { conn.disconnect() }
-                    currentUrl = nextUri.toString()
+                    currentUrl = nextUrl.toString()
                     if (status == 303 || ((status == 301 || status == 302) && currentMethod == "POST")) {
                         currentMethod = "GET"
                         currentBody = null
+                        stripBodyHeaders = true
                     }
                     redirects++
                     continue
@@ -140,11 +151,16 @@ internal class HttpConnectionHelper(
             name.equals("Proxy-Authorization", ignoreCase = true)
     }
 
-    private fun isSameOrigin(a: URI, b: URI): Boolean {
-        val schemeA = a.scheme?.lowercase() ?: ""
-        val schemeB = b.scheme?.lowercase() ?: ""
-        val hostA = a.host?.lowercase() ?: ""
-        val hostB = b.host?.lowercase() ?: ""
+    private fun isBodyHeader(name: String): Boolean {
+        return name.equals("Content-Type", ignoreCase = true) ||
+            name.equals("Content-Length", ignoreCase = true)
+    }
+
+    private fun isSameOrigin(a: URL, b: URL): Boolean {
+        val schemeA = a.protocol.lowercase()
+        val schemeB = b.protocol.lowercase()
+        val hostA = a.host.lowercase()
+        val hostB = b.host.lowercase()
         val portA = if (a.port > 0) a.port else defaultPort(schemeA)
         val portB = if (b.port > 0) b.port else defaultPort(schemeB)
         return schemeA == schemeB && hostA == hostB && portA == portB

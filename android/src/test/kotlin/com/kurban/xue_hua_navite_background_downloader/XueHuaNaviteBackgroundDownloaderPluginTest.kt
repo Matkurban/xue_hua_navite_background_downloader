@@ -6,7 +6,11 @@ import android.app.Service
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import com.kurban.xue_hua_navite_background_downloader.models.ChunkRecord
+import com.kurban.xue_hua_navite_background_downloader.models.SidecarMetadata
+import com.kurban.xue_hua_navite_background_downloader.notification.DownloadNotificationManager
 import com.kurban.xue_hua_navite_background_downloader.service.ServiceDispatcher
+import com.kurban.xue_hua_navite_background_downloader.storage.SidecarMetadataStore
 import com.kurban.xue_hua_navite_background_downloader.support.LocalHttpRequest
 import com.kurban.xue_hua_navite_background_downloader.support.LocalTestHttpServer
 import com.kurban.xue_hua_navite_background_downloader.support.RecordingDispatcher
@@ -484,20 +488,35 @@ internal class XueHuaNaviteBackgroundDownloaderPluginTest {
         plugin.onMethodCall(MethodCall("pause", mapOf("taskId" to "task_race")), pauseResult)
         assertTrue(pauseEnteredAwait.await(3, TimeUnit.SECONDS), "pauseInternal should invoke control.pause()")
 
-        // Preempt with cancel while pauseInternal is waiting for worker exit.
-        val cancelResult = Mockito.mock(MethodChannel.Result::class.java)
+        // Queue cancel while pauseInternal is waiting for worker exit on serial controlExecutor.
+        val cancelCompleted = CountDownLatch(1)
+        var cancelReturnedStatus: String? = null
+        val cancelResult = object : MethodChannel.Result {
+            override fun success(result: Any?) {
+                cancelReturnedStatus = (result as? Map<*, *>)?.get("status") as? String
+                cancelCompleted.countDown()
+            }
+            override fun error(errorCode: String, errorMessage: String?, errorDetails: Any?) {
+                cancelCompleted.countDown()
+            }
+            override fun notImplemented() {
+                cancelCompleted.countDown()
+            }
+        }
         plugin.onMethodCall(
             MethodCall("cancel", mapOf("taskId" to "task_race", "deletePartialFile" to true)),
             cancelResult
         )
 
-        // Allow worker exit so pauseInternal finishes.
+        // Allow worker exit so pauseInternal and serialized cancel finish cleanly.
         releaseWorker()
         assertTrue(pauseCompleted.await(3, TimeUnit.SECONDS), "pause Result must complete")
+        assertTrue(cancelCompleted.await(3, TimeUnit.SECONDS), "cancel Result must complete")
 
-        // Task must remain canceled and not be overwritten back to paused.
-        assertEquals("canceled", pauseReturnedStatus)
-        assertEquals(listOf("canceled"), emittedStatuses.toList())
+        // Final task status must be canceled and not overwritten back to paused.
+        assertEquals("paused", pauseReturnedStatus)
+        assertEquals("canceled", cancelReturnedStatus)
+        assertEquals("canceled", emittedStatuses.lastOrNull())
 
         // Verify controlExecutor exception path always completes Result with error.
         val errorLatch = CountDownLatch(1)
@@ -1613,6 +1632,374 @@ internal class XueHuaNaviteBackgroundDownloaderPluginTest {
                 seenIfRange.none { it.startsWith("W/", ignoreCase = true) },
                 "Weak ETag must never be sent in If-Range: $seenIfRange"
             )
+        } finally {
+            shutdownTestResources(plugin, server)
+        }
+    }
+
+    @Test
+    fun conflictResolution_fail_failsWithFileExistsWithoutOverwriting() {
+        val payload = deterministicBytes(4 * 1024, seed = 101)
+        val server = startLocalServer { req ->
+            serveBytesWithRange(req, payload, supportRange = true, etag = "\"v-fail\"")
+        }
+        val plugin = createConfiguredTestPlugin()
+        val saveDir = File(tempDir, "fail_conflict_dir").apply { mkdirs() }
+        val existingFile = File(saveDir, "existing.bin").apply { writeText("original-content") }
+        try {
+            val url = "http://127.0.0.1:${server.address.port}/existing.bin"
+            invokeMethod(
+                plugin,
+                "enqueue",
+                mapOf(
+                    "taskId" to "conflict_fail_1",
+                    "url" to url,
+                    "saveDirectory" to saveDir.absolutePath,
+                    "fileName" to "existing.bin",
+                    "conflictResolution" to "fail",
+                    "maxRetries" to 0
+                )
+            )
+            val done = waitForTerminalTask(plugin, "conflict_fail_1")
+            assertEquals("failed", done["status"])
+            val err = done["error"] as? Map<*, *>
+            assertNotNull(err)
+            assertEquals("file_exists", err["code"])
+            assertEquals("original-content", existingFile.readText())
+        } finally {
+            shutdownTestResources(plugin, server)
+        }
+    }
+
+    @Test
+    fun multipartProbeStrategy_headOnlyAndHeadFirst_followWireProtocol() {
+        val payload = deterministicBytes(64 * 1024, seed = 103)
+        val expectedSha = sha256Hex(payload)
+        val headCount = AtomicInteger(0)
+        val rangeProbeCount = AtomicInteger(0)
+        val rejectHeadWith405 = AtomicBoolean(false)
+
+        val server = startLocalServer { req ->
+            if (req.method == "HEAD") {
+                headCount.incrementAndGet()
+                if (rejectHeadWith405.get()) {
+                    req.sendResponse(405, "Method Not Allowed", emptyMap(), 0L)
+                    return@startLocalServer
+                }
+            }
+            if (req.headers["range"] == "bytes=0-0") {
+                rangeProbeCount.incrementAndGet()
+            }
+            serveBytesWithRange(req, payload, supportRange = true, etag = "\"probe-v1\"")
+        }
+        val plugin = createConfiguredTestPlugin()
+        try {
+            val url = "http://127.0.0.1:${server.address.port}/probe.bin"
+            // 1. headOnly uses HEAD without Range bytes=0-0 probe
+            invokeMethod(
+                plugin,
+                "enqueue",
+                mapOf(
+                    "taskId" to "probe_head_only",
+                    "url" to url,
+                    "saveDirectory" to tempDir.absolutePath,
+                    "fileName" to "probe_head_only.bin",
+                    "maxRetries" to 0,
+                    "multipartConfig" to mapOf(
+                        "enabled" to true,
+                        "threadsPerTask" to 3,
+                        "minFileSizeBytes" to 1024,
+                        "minChunkSizeBytes" to 1024,
+                        "probeStrategy" to "headOnly",
+                        "fallbackToSingleStream" to false
+                    )
+                )
+            )
+            val done1 = waitForTerminalTask(plugin, "probe_head_only")
+            assertEquals("completed", done1["status"])
+            assertEquals(true, done1["isMultipart"])
+            assertTrue(headCount.get() >= 1, "headOnly should issue HEAD request")
+            assertEquals(0, rangeProbeCount.get(), "headOnly should not issue Range 0-0 probe")
+            assertEquals(expectedSha, sha256Hex(File(tempDir, "probe_head_only.bin").readBytes()))
+
+            // 2. headFirst falls back to Range 0-0 when HEAD returns 405 even if fallbackToSingleStream == false
+            rejectHeadWith405.set(true)
+            invokeMethod(
+                plugin,
+                "enqueue",
+                mapOf(
+                    "taskId" to "probe_head_first",
+                    "url" to url,
+                    "saveDirectory" to tempDir.absolutePath,
+                    "fileName" to "probe_head_first.bin",
+                    "maxRetries" to 0,
+                    "multipartConfig" to mapOf(
+                        "enabled" to true,
+                        "threadsPerTask" to 3,
+                        "minFileSizeBytes" to 1024,
+                        "minChunkSizeBytes" to 1024,
+                        "probeStrategy" to "headFirst",
+                        "fallbackToSingleStream" to false
+                    )
+                )
+            )
+            val done2 = waitForTerminalTask(plugin, "probe_head_first")
+            assertEquals("completed", done2["status"], "headFirst must fall back to rangeGet on 405, got $done2")
+            assertEquals(true, done2["isMultipart"])
+            assertTrue(rangeProbeCount.get() >= 1, "headFirst should fall back to Range 0-0 probe")
+            assertEquals(expectedSha, sha256Hex(File(tempDir, "probe_head_first.bin").readBytes()))
+        } finally {
+            shutdownTestResources(plugin, server)
+        }
+    }
+
+    @Test
+    fun priorityScheduling_criticalRunsBeforeHigh() {
+        val payload = deterministicBytes(8 * 1024, seed = 107)
+        val requestOrder = CopyOnWriteArrayList<String>()
+        val server = startLocalServer { req ->
+            requestOrder.add(req.path)
+            serveBytesWithRange(req, payload, supportRange = true, etag = "\"prio-v1\"")
+        }
+        val plugin = createConfiguredTestPlugin()
+        try {
+            invokeMethod(
+                plugin,
+                "configure",
+                mapOf(
+                    "maxConcurrentTasks" to 1,
+                    "enableNotifications" to false,
+                    "checkDiskSpace" to false,
+                    "multipartConfig" to mapOf("enabled" to false)
+                )
+            )
+            val releaseBlocker = plugin.registerRunningTaskForTesting(
+                "blocker",
+                File(tempDir, "blocker.bin").absolutePath
+            )
+            val baseUrl = "http://127.0.0.1:${server.address.port}"
+            invokeMethod(
+                plugin,
+                "enqueue",
+                mapOf(
+                    "taskId" to "task_high",
+                    "url" to "$baseUrl/high.bin",
+                    "saveDirectory" to tempDir.absolutePath,
+                    "fileName" to "high.bin",
+                    "priority" to "high"
+                )
+            )
+            Thread.sleep(15L)
+            invokeMethod(
+                plugin,
+                "enqueue",
+                mapOf(
+                    "taskId" to "task_critical",
+                    "url" to "$baseUrl/critical.bin",
+                    "saveDirectory" to tempDir.absolutePath,
+                    "fileName" to "critical.bin",
+                    "priority" to "critical"
+                )
+            )
+
+            releaseBlocker()
+            val tCrit = waitForTerminalTask(plugin, "task_critical")
+            val tHigh = waitForTerminalTask(plugin, "task_high")
+            assertEquals("completed", tCrit["status"])
+            assertEquals("completed", tHigh["status"])
+            assertEquals(listOf("/critical.bin", "/high.bin"), requestOrder.toList())
+        } finally {
+            shutdownTestResources(plugin, server)
+        }
+    }
+
+    @Test
+    fun notificationTemplate_replacesFileNamePlaceholder() {
+        val mockContext = Mockito.mock(Context::class.java)
+        val manager = DownloadNotificationManager(
+            contextProvider = { mockContext },
+            sdkIntProvider = { 24 },
+            channelIdProvider = { "ch" },
+            channelNameProvider = { "Ch" },
+            globalEnabledProvider = { true }
+        )
+        assertEquals("report.pdf (50%)", manager.formatTemplate("{fileName} ({progress}%)", "report.pdf", 50, "1 KB/s"))
+        assertEquals("report.pdf done", manager.formatTemplate("{filename} done", "report.pdf", 100, "0 B/s"))
+    }
+
+    @Test
+    fun singleStreamResume_invalidContentRange206_resetsAndCompletes() {
+        val payload = deterministicBytes(32 * 1024, seed = 109)
+        val expectedSha = sha256Hex(payload)
+        val servedBad206 = AtomicBoolean(false)
+
+        val server = startLocalServer { req ->
+            val rangeHeader = req.headers["range"]
+            if (rangeHeader != null && servedBad206.compareAndSet(false, true)) {
+                // Intentionally return a mismatched Content-Range start (0 instead of requested offset)
+                val headers = mapOf(
+                    "Content-Type" to "application/octet-stream",
+                    "Content-Range" to "bytes 0-${payload.size - 1}/${payload.size}",
+                    "ETag" to "\"v-range-test\""
+                )
+                req.sendResponse(206, "Partial Content", headers, payload.size.toLong()) { out ->
+                    out.write(payload)
+                    out.flush()
+                }
+            } else {
+                serveBytesWithRange(req, payload, supportRange = true, etag = "\"v-range-test\"")
+            }
+        }
+        val plugin = createConfiguredTestPlugin()
+        try {
+            val targetPath = File(tempDir, "bad_206.bin").absolutePath
+            // Seed a stale .part file so single-stream attempt sends Range: bytes=4096-
+            File("$targetPath.part").writeBytes(ByteArray(4096) { 0x55 })
+            invokeMethod(
+                plugin,
+                "configure",
+                mapOf(
+                    "enableNotifications" to false,
+                    "checkDiskSpace" to false,
+                    "multipartConfig" to mapOf("enabled" to false)
+                )
+            )
+            val url = "http://127.0.0.1:${server.address.port}/bad_206.bin"
+            // Put task directly into paused->resume or retry flow via enqueue+seed? Enqueue deletes .part, so seed after pause or create persisted paused task
+            val taskFile = File(tempDir, "xue_hua_downloader_tasks.json")
+            taskFile.writeText(
+                """
+                {
+                  "tasks": [
+                    {
+                      "taskId": "bad_206_task",
+                      "url": "$url",
+                      "saveDirectory": "${tempDir.absolutePath}",
+                      "fileName": "bad_206.bin",
+                      "savePath": "$targetPath",
+                      "status": "paused",
+                      "group": "default",
+                      "priority": "normal",
+                      "conflictResolution": "overwrite",
+                      "method": "GET",
+                      "downloadedBytes": 4096,
+                      "totalBytes": ${payload.size},
+                      "progress": 0.1,
+                      "retryCount": 0,
+                      "maxRetries": 2,
+                      "supportsResume": true,
+                      "allowPause": true,
+                      "requiresUnmeteredNetwork": false,
+                      "checksumAlgorithm": "sha256",
+                      "retryBaseDelayMs": 100,
+                      "createdAtMs": 1000,
+                      "updatedAtMs": 1000,
+                      "headers": {},
+                      "metadata": {},
+                      "notificationConfig": {"enabled": false, "showProgress": false}
+                    }
+                  ]
+                }
+                """.trimIndent()
+            )
+            plugin.loadPersistedTasks()
+            invokeMethod(plugin, "resume", mapOf("taskId" to "bad_206_task"))
+            val done = waitForTerminalTask(plugin, "bad_206_task")
+            assertEquals("completed", done["status"], "Expected recovery after bad 206, got $done")
+            assertTrue(servedBad206.get(), "Test must have exercised bad 206 path")
+            assertEquals(expectedSha, sha256Hex(File(targetPath).readBytes()))
+        } finally {
+            shutdownTestResources(plugin, server)
+        }
+    }
+
+    @Test
+    fun sidecarMetadataStore_concurrentWrites_neverCorruptMetadata() {
+        val store = SidecarMetadataStore()
+        val savePath = File(tempDir, "concurrent_meta.bin").absolutePath
+        val pool = Executors.newFixedThreadPool(8)
+        val errors = CopyOnWriteArrayList<Throwable>()
+        val latch = CountDownLatch(8)
+        try {
+            for (t in 0 until 8) {
+                pool.execute {
+                    try {
+                        for (i in 0 until 25) {
+                            val meta = SidecarMetadata(
+                                version = 1,
+                                url = "https://example.invalid/concurrent.bin",
+                                totalBytes = 1024L,
+                                eTag = "\"v-$t-$i\"",
+                                lastModified = null,
+                                chunks = listOf(
+                                    ChunkRecord(0, 0L, 511L, downloadedBytes = (i * 10L), status = "running"),
+                                    ChunkRecord(1, 512L, 1023L, downloadedBytes = (i * 5L), status = "running")
+                                )
+                            )
+                            store.writeSidecarMetadata(savePath, meta)
+                            store.readSidecarMetadata(savePath)
+                        }
+                    } catch (e: Throwable) {
+                        errors.add(e)
+                    } finally {
+                        latch.countDown()
+                    }
+                }
+            }
+            assertTrue(latch.await(15, TimeUnit.SECONDS))
+            assertTrue(errors.isEmpty(), "Concurrent sidecar writes failed: $errors")
+            val finalMeta = store.readSidecarMetadata(savePath)
+            assertNotNull(finalMeta)
+            assertEquals(1024L, finalMeta.totalBytes)
+            assertEquals(2, finalMeta.chunks.size)
+        } finally {
+            pool.shutdownNow()
+        }
+    }
+
+    @Test
+    fun multipartDownload_rapidCancel_exitsQuicklyWithout10sHang() {
+        val payload = deterministicBytes(256 * 1024, seed = 113)
+        val throttled = AtomicBoolean(true)
+        val server = startLocalServer { req ->
+            serveBytesWithRange(
+                req = req,
+                payload = payload,
+                etag = "\"rapid-cancel-v1\"",
+                supportRange = true,
+                throttleFlag = throttled
+            )
+        }
+        val plugin = createConfiguredTestPlugin()
+        try {
+            val url = "http://127.0.0.1:${server.address.port}/rapid_cancel.bin"
+            invokeMethod(
+                plugin,
+                "enqueue",
+                mapOf(
+                    "taskId" to "rapid_cancel_1",
+                    "url" to url,
+                    "saveDirectory" to tempDir.absolutePath,
+                    "fileName" to "rapid_cancel.bin",
+                    "maxRetries" to 0,
+                    "multipartConfig" to mapOf(
+                        "enabled" to true,
+                        "threadsPerTask" to 4,
+                        "minFileSizeBytes" to 1024,
+                        "minChunkSizeBytes" to 1024
+                    )
+                )
+            )
+            val startMs = System.currentTimeMillis()
+            val canceled = invokeMethod(
+                plugin,
+                "cancel",
+                mapOf("taskId" to "rapid_cancel_1", "deletePartialFile" to true)
+            ) as? Map<*, *>
+            val elapsedMs = System.currentTimeMillis() - startMs
+            assertNotNull(canceled)
+            assertEquals("canceled", canceled["status"])
+            assertTrue(elapsedMs < 3500L, "Rapid cancel should exit quickly without 10s latch hang, took ${elapsedMs}ms")
         } finally {
             shutdownTestResources(plugin, server)
         }

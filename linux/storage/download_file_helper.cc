@@ -84,12 +84,17 @@ fs::path DownloadFileHelper::SafeChildPath(const fs::path& dir,
                                            int64_t now_ms) {
   const fs::path base = dir.lexically_normal();
   const fs::path candidate = (base / file_name).lexically_normal();
-  const std::string base_str = base.string();
-  const std::string cand_str = candidate.string();
-  const std::string prefix =
-      (!base_str.empty() && base_str.back() == '/') ? base_str
-                                                    : (base_str + "/");
-  if (cand_str.size() > prefix.size() && cand_str.rfind(prefix, 0) == 0) {
+  const fs::path rel = candidate.lexically_relative(base);
+  bool is_safe_child = !rel.empty() && rel != ".";
+  if (is_safe_child) {
+    for (const auto& part : rel) {
+      if (part == "..") {
+        is_safe_child = false;
+        break;
+      }
+    }
+  }
+  if (is_safe_child) {
     return candidate;
   }
   return (base / ("download_" + std::to_string(now_ms) + ".bin"))

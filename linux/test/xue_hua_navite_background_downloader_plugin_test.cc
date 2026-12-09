@@ -25,22 +25,27 @@ TEST(XueHuaNaviteBackgroundDownloaderPlugin, GetCapabilities) {
   ASSERT_EQ(fl_value_get_type(store), FL_VALUE_TYPE_STRING);
   const gchar* store_path = fl_value_get_string(store);
   ASSERT_NE(store_path, nullptr);
-  EXPECT_NE(std::strstr(store_path, "xue_hua_downloader_tasks.tsv"), nullptr);
+  EXPECT_NE(std::strstr(store_path, "xue_hua_downloader_tasks.json"), nullptr);
 
   FlValue* mp = fl_value_lookup_string(result, "supportsMultipartDownload");
   ASSERT_NE(mp, nullptr);
   ASSERT_EQ(fl_value_get_type(mp), FL_VALUE_TYPE_BOOL);
-  EXPECT_TRUE(fl_value_get_bool(mp));
-
   FlValue* max_threads = fl_value_lookup_string(result, "maxThreadsPerTask");
   ASSERT_NE(max_threads, nullptr);
   ASSERT_EQ(fl_value_get_type(max_threads), FL_VALUE_TYPE_INT);
-  EXPECT_EQ(fl_value_get_int(max_threads), 16);
-
-  FlValue* throttle = fl_value_lookup_string(result, "supportsBandwidthThrottling");
+  FlValue* throttle =
+      fl_value_lookup_string(result, "supportsBandwidthThrottling");
   ASSERT_NE(throttle, nullptr);
   ASSERT_EQ(fl_value_get_type(throttle), FL_VALUE_TYPE_BOOL);
+#if defined(HAVE_LIBCURL)
+  EXPECT_TRUE(fl_value_get_bool(mp));
+  EXPECT_EQ(fl_value_get_int(max_threads), 16);
   EXPECT_TRUE(fl_value_get_bool(throttle));
+#else
+  EXPECT_FALSE(fl_value_get_bool(mp));
+  EXPECT_EQ(fl_value_get_int(max_threads), 1);
+  EXPECT_FALSE(fl_value_get_bool(throttle));
+#endif
 }
 
 }  // namespace test

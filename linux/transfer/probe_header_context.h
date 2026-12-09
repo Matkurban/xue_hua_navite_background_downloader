@@ -7,6 +7,8 @@
 #include <fstream>
 #include <string>
 
+namespace xue_hua_linux_downloader {
+
 class BandwidthLimiter;
 class LinuxDownloaderEngine;
 
@@ -25,6 +27,7 @@ struct ProbeHeaderContext {
   std::string accept_ranges;
   std::string etag;
   std::string last_modified;
+  std::string content_type;
   int64_t content_length = -1;
   std::ofstream* stream_reuse_ofs = nullptr;
   bool reuse_200 = false;
@@ -39,5 +42,7 @@ struct ProbeHeaderContext {
   int64_t last_emit_bytes = 0;
   double smoothed_speed = 0.0;
 };
+
+}  // namespace xue_hua_linux_downloader
 
 #endif  // FLUTTER_PLUGIN_XUE_HUA_NAVITE_BACKGROUND_DOWNLOADER_TRANSFER_PROBE_HEADER_CONTEXT_H_

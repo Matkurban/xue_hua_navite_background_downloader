@@ -13,7 +13,6 @@
 
 struct _XueHuaNaviteBackgroundDownloaderPlugin {
   GObject parent_instance;
-  FlMethodChannel* method_channel;
   FlEventChannel* event_channel;
   bool event_listening;
 };
@@ -44,8 +43,13 @@ static void xue_hua_navite_background_downloader_plugin_dispose(
   XueHuaNaviteBackgroundDownloaderPlugin* self =
       XUE_HUA_NAVITE_BACKGROUND_DOWNLOADER_PLUGIN(object);
   xue_hua_engine_detach_plugin(self);
-  g_clear_object(&self->method_channel);
-  g_clear_object(&self->event_channel);
+  if (self->event_channel) {
+    g_object_remove_weak_pointer(
+        G_OBJECT(self->event_channel),
+        reinterpret_cast<gpointer*>(&self->event_channel));
+    self->event_channel = nullptr;
+  }
+  self->event_listening = false;
   G_OBJECT_CLASS(xue_hua_navite_background_downloader_plugin_parent_class)
       ->dispose(object);
 }
@@ -58,6 +62,7 @@ static void xue_hua_navite_background_downloader_plugin_class_init(
 
 static void xue_hua_navite_background_downloader_plugin_init(
     XueHuaNaviteBackgroundDownloaderPlugin* self) {
+  self->event_channel = nullptr;
   self->event_listening = false;
 }
 
@@ -98,19 +103,21 @@ void xue_hua_navite_background_downloader_plugin_register_with_registrar(
           xue_hua_navite_background_downloader_plugin_get_type(), nullptr));
 
   g_autoptr(FlStandardMethodCodec) codec = fl_standard_method_codec_new();
-  plugin->method_channel = fl_method_channel_new(
+  g_autoptr(FlMethodChannel) method_channel = fl_method_channel_new(
       fl_plugin_registrar_get_messenger(registrar),
       "com.kurban.xue_hua_navite_background_downloader/methods",
       FL_METHOD_CODEC(codec));
   fl_method_channel_set_method_call_handler(
-      plugin->method_channel, method_call_cb, g_object_ref(plugin),
-      g_object_unref);
+      method_channel, method_call_cb, g_object_ref(plugin), g_object_unref);
 
-  plugin->event_channel = fl_event_channel_new(
+  g_autoptr(FlEventChannel) event_channel = fl_event_channel_new(
       fl_plugin_registrar_get_messenger(registrar),
       "com.kurban.xue_hua_navite_background_downloader/events",
       FL_METHOD_CODEC(codec));
-  fl_event_channel_set_stream_handlers(plugin->event_channel, event_listen_cb,
+  plugin->event_channel = event_channel;
+  g_object_add_weak_pointer(G_OBJECT(event_channel),
+                            reinterpret_cast<gpointer*>(&plugin->event_channel));
+  fl_event_channel_set_stream_handlers(event_channel, event_listen_cb,
                                        event_cancel_cb, g_object_ref(plugin),
                                        g_object_unref);
 

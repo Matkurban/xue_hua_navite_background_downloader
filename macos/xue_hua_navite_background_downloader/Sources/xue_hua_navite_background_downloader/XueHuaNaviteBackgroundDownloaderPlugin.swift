@@ -96,8 +96,10 @@ public final class XueHuaNaviteBackgroundDownloaderPlugin: NSObject,
   public override init() {
     super.init()
     let config = URLSessionConfiguration.default
-    config.timeoutIntervalForRequest = 15.0
-    config.timeoutIntervalForResource = 3600.0
+    config.urlCache = nil
+    config.requestCachePolicy = .reloadIgnoringLocalCacheData
+    config.timeoutIntervalForRequest = 30.0
+    config.timeoutIntervalForResource = 604800.0
     config.httpMaximumConnectionsPerHost = 64
     config.waitsForConnectivity = false
     urlSession = URLSession(
@@ -109,10 +111,30 @@ public final class XueHuaNaviteBackgroundDownloaderPlugin: NSObject,
     pathMonitor.pathUpdateHandler = { [weak self] path in
       guard let self = self else { return }
       let available = (path.status == .satisfied)
-      let expensive = path.isExpensive
+      let expensive = path.isExpensive || path.isConstrained
       self.stateQueue.async {
         self.isNetworkAvailable = available
         self.isNetworkExpensive = expensive
+        if !available || expensive {
+          var abortedAny = false
+          for record in self.tasks.values {
+            if record.status == "running" && record.requiresUnmeteredNetwork {
+              self.stopActiveTransfersLocked(taskId: record.taskId, flushMeta: true)
+              self.syncDownloadedBytesFromDiskLocked(record)
+              self.failTaskLocked(
+                record,
+                code: "unmetered_network_required",
+                message: "Active connection became metered/unavailable while requiresUnmeteredNetwork is enabled.",
+                httpStatus: nil,
+                recoverable: true
+              )
+              abortedAny = true
+            }
+          }
+          if abortedAny {
+            self.scheduleQueueLocked()
+          }
+        }
       }
     }
     pathMonitor.start(queue: DispatchQueue.global(qos: .utility))
@@ -143,8 +165,17 @@ public final class XueHuaNaviteBackgroundDownloaderPlugin: NSObject,
     eventChannel.setStreamHandler(instance)
 
     DownloadNotificationHelper.installDelegateIfSupported(instance) { prev in
-      instance.previousNotificationDelegate = prev
+      if prev !== instance {
+        instance.previousNotificationDelegate = prev
+      }
     }
+  }
+
+  /// 引擎解绑时清理事件流引用，避免悬空回调。
+  ///
+  /// Clears the event sink when detaching from the Flutter engine.
+  public func detachFromEngine(for registrar: FlutterPluginRegistrar) {
+    eventSink = nil
   }
 
   /// 控制应用在前台时如何展示本插件触发的系统下载通知。
@@ -163,6 +194,7 @@ public final class XueHuaNaviteBackgroundDownloaderPlugin: NSObject,
     if notification.request.identifier.hasPrefix("xue_hua_dl_") {
       completionHandler([.banner, .list, .sound])
     } else if let prev = previousNotificationDelegate,
+      prev !== self,
       prev.responds(
         to: #selector(
           UNUserNotificationCenterDelegate.userNotificationCenter(
@@ -171,7 +203,46 @@ public final class XueHuaNaviteBackgroundDownloaderPlugin: NSObject,
       prev.userNotificationCenter?(
         center, willPresent: notification, withCompletionHandler: completionHandler)
     } else {
-      completionHandler([.banner, .list, .sound])
+      completionHandler([])
+    }
+  }
+
+  /// 将通知点击响应事件转发至宿主原有代理，避免吞掉宿主通知回调。
+  ///
+  /// Forwards notification response events to the previous notification center delegate.
+  public func userNotificationCenter(
+    _ center: UNUserNotificationCenter,
+    didReceive response: UNNotificationResponse,
+    withCompletionHandler completionHandler: @escaping () -> Void
+  ) {
+    if let prev = previousNotificationDelegate,
+      prev !== self,
+      prev.responds(
+        to: #selector(
+          UNUserNotificationCenterDelegate.userNotificationCenter(
+            _:didReceive:withCompletionHandler:)))
+    {
+      prev.userNotificationCenter?(
+        center, didReceive: response, withCompletionHandler: completionHandler)
+    } else {
+      completionHandler()
+    }
+  }
+
+  /// 将通知设置入口事件转发至宿主原有代理。
+  ///
+  /// Forwards openSettingsFor notification events to the previous delegate.
+  public func userNotificationCenter(
+    _ center: UNUserNotificationCenter,
+    openSettingsFor notification: UNNotification?
+  ) {
+    if let prev = previousNotificationDelegate,
+      prev !== self,
+      prev.responds(
+        to: #selector(
+          UNUserNotificationCenterDelegate.userNotificationCenter(_:openSettingsFor:)))
+    {
+      prev.userNotificationCenter?(center, openSettingsFor: notification)
     }
   }
 
@@ -246,22 +317,24 @@ public final class XueHuaNaviteBackgroundDownloaderPlugin: NSObject,
         )
         self.checkDiskSpace = args["checkDiskSpace"] as? Bool ?? true
         self.maxRedirects = min(30, max(0, args["maxRedirects"] as? Int ?? 10))
-        if self.autoResumeOnStartup && !self.startupInterruptedTaskIds.isEmpty {
+        if !self.startupInterruptedTaskIds.isEmpty {
           let interruptedIds = self.startupInterruptedTaskIds
           self.startupInterruptedTaskIds.removeAll()
-          var resumedAny = false
-          let now = Self.nowMs()
-          for id in interruptedIds {
-            if let rec = self.tasks[id], rec.status == "paused" {
-              rec.status = "queued"
-              rec.retryNotBeforeMs = 0
-              rec.updatedAtMs = now
-              self.emitTaskUpdate(rec)
-              resumedAny = true
+          if self.autoResumeOnStartup {
+            var resumedAny = false
+            let now = Self.nowMs()
+            for id in interruptedIds {
+              if let rec = self.tasks[id], rec.status == "paused" {
+                rec.status = "queued"
+                rec.retryNotBeforeMs = 0
+                rec.updatedAtMs = now
+                self.emitTaskUpdate(rec)
+                resumedAny = true
+              }
             }
-          }
-          if resumedAny {
-            self.persistTasksLocked()
+            if resumedAny {
+              self.persistTasksLocked()
+            }
           }
         }
         self.drainConnectionWaitersLocked()
@@ -381,6 +454,7 @@ public final class XueHuaNaviteBackgroundDownloaderPlugin: NSObject,
         var updated: [[String: Any?]] = []
         for record in self.tasks.values {
           if let g = group, record.group != g { continue }
+          self.startupInterruptedTaskIds.remove(record.taskId)
           if record.status == "queued" || record.status == "running" {
             if let paused = self.pauseLocked(taskId: record.taskId) {
               updated.append(paused.toMap())
@@ -446,6 +520,9 @@ public final class XueHuaNaviteBackgroundDownloaderPlugin: NSObject,
         }
         for id in removedIds {
           self.tasks.removeValue(forKey: id)
+          self.taskGenerations.removeValue(forKey: id)
+          self.canceledDeletePartialTaskIds.remove(id)
+          self.startupInterruptedTaskIds.remove(id)
         }
         if !removedIds.isEmpty {
           self.persistTasksLocked()
@@ -806,8 +883,22 @@ public final class XueHuaNaviteBackgroundDownloaderPlugin: NSObject,
   private func retryLocked(taskId: String) -> TaskRecord? {
     startupInterruptedTaskIds.remove(taskId)
     guard let record = tasks[taskId] else { return nil }
+    guard record.status == "failed" || record.status == "canceled" else { return record }
     stopActiveTransfersLocked(taskId: taskId, flushMeta: true)
     canceledDeletePartialTaskIds.remove(taskId)
+
+    if record.conflictResolution == "uniqueName",
+      FileManager.default.fileExists(atPath: record.savePath)
+    {
+      let unique = DownloadFileHelper.resolveDestinationURL(
+        dir: URL(fileURLWithPath: record.saveDirectory, isDirectory: true),
+        fileName: record.fileName,
+        conflictResolution: "uniqueName",
+        reservedPaths: reservedTaskPathsLocked(excluding: record.taskId)
+      )
+      record.fileName = unique.lastPathComponent
+      record.savePath = unique.path
+    }
 
     let partPath = record.savePath + ".part"
     if record.allowPause && FileManager.default.fileExists(atPath: partPath) {
@@ -828,6 +919,8 @@ public final class XueHuaNaviteBackgroundDownloaderPlugin: NSObject,
     record.retryCount = 0
     record.retryNotBeforeMs = 0
     record.error = nil
+    record.computedChecksum = nil
+    record.completedAtMs = nil
     record.bytesPerSecond = 0.0
     record.estimatedRemainingMs = -1
     record.activeChunkCount = 0
@@ -848,8 +941,9 @@ public final class XueHuaNaviteBackgroundDownloaderPlugin: NSObject,
   private func removeTaskLocked(taskId: String, deleteFile: Bool) -> Bool {
     startupInterruptedTaskIds.remove(taskId)
     stopActiveTransfersLocked(taskId: taskId, flushMeta: false)
-    canceledDeletePartialTaskIds.insert(taskId)
     guard let removed = tasks.removeValue(forKey: taskId) else { return false }
+    taskGenerations.removeValue(forKey: taskId)
+    canceledDeletePartialTaskIds.remove(taskId)
     try? FileManager.default.removeItem(atPath: removed.savePath + ".part")
     Self.deleteSidecarFiles(savePath: removed.savePath)
     if deleteFile {
@@ -865,9 +959,7 @@ public final class XueHuaNaviteBackgroundDownloaderPlugin: NSObject,
   ///
   /// Schedules queued tasks ordered by priority and creation time up to `maxConcurrentTasks`.
   private func scheduleQueueLocked() {
-    let runningCount = activeTaskCountLocked()
-    let available = maxConcurrentTasks - runningCount
-    if available <= 0 {
+    if activeTaskCountLocked() >= maxConcurrentTasks {
       updateBackgroundKeepAliveLocked()
       return
     }
@@ -883,9 +975,11 @@ public final class XueHuaNaviteBackgroundDownloaderPlugin: NSObject,
         if p0 != p1 { return p0 > p1 }
         return $0.createdAtMs < $1.createdAtMs
       }
-      .prefix(available)
 
     for record in candidates {
+      if activeTaskCountLocked() >= maxConcurrentTasks {
+        break
+      }
       startTaskTransferLocked(record)
     }
     updateBackgroundKeepAliveLocked()
@@ -1049,15 +1143,25 @@ public final class XueHuaNaviteBackgroundDownloaderPlugin: NSObject,
     allowResetOnChange: Bool
   ) {
     let taskId = record.taskId
+    let expectedGeneration = taskGenerations[taskId] ?? 0
     acquireConnectionPermitLocked { [weak self] in
       guard let self = self else { return }
-      guard let current = self.tasks[taskId], current.status == "running" else {
+      guard let current = self.tasks[taskId],
+        current.status == "running",
+        self.activeTaskIds.contains(taskId),
+        self.taskGenerations[taskId] == expectedGeneration
+      else {
         self.releaseConnectionPermitLocked()
         return
       }
       var req = URLRequest(url: requestURL)
       req.httpMethod = isHeadProbe ? "HEAD" : "GET"
-      req.timeoutInterval = Double(self.readTimeoutMs) / 1000.0
+      req.timeoutInterval = Double(max(self.connectTimeoutMs, self.readTimeoutMs)) / 1000.0
+      if current.requiresUnmeteredNetwork {
+        req.allowsCellularAccess = false
+        req.allowsExpensiveNetworkAccess = false
+        req.allowsConstrainedNetworkAccess = false
+      }
       req.setValue(self.userAgent, forHTTPHeaderField: "User-Agent")
       for (k, v) in current.headers {
         req.setValue(v, forHTTPHeaderField: k)
@@ -1092,9 +1196,14 @@ public final class XueHuaNaviteBackgroundDownloaderPlugin: NSObject,
   ///   - requestURL: 请求 URL / Parsed request URL.
   private func startSingleStreamLocked(record: TaskRecord, requestURL: URL) {
     let taskId = record.taskId
+    let expectedGeneration = taskGenerations[taskId] ?? 0
     acquireConnectionPermitLocked { [weak self] in
       guard let self = self else { return }
-      guard let current = self.tasks[taskId], current.status == "running" else {
+      guard let current = self.tasks[taskId],
+        current.status == "running",
+        self.activeTaskIds.contains(taskId),
+        self.taskGenerations[taskId] == expectedGeneration
+      else {
         self.releaseConnectionPermitLocked()
         return
       }
@@ -1109,7 +1218,12 @@ public final class XueHuaNaviteBackgroundDownloaderPlugin: NSObject,
 
       var urlRequest = URLRequest(url: requestURL)
       urlRequest.httpMethod = current.method
-      urlRequest.timeoutInterval = Double(self.readTimeoutMs) / 1000.0
+      urlRequest.timeoutInterval = Double(max(self.connectTimeoutMs, self.readTimeoutMs)) / 1000.0
+      if current.requiresUnmeteredNetwork {
+        urlRequest.allowsCellularAccess = false
+        urlRequest.allowsExpensiveNetworkAccess = false
+        urlRequest.allowsConstrainedNetworkAccess = false
+      }
       urlRequest.setValue(self.userAgent, forHTTPHeaderField: "User-Agent")
       for (k, v) in current.headers {
         urlRequest.setValue(v, forHTTPHeaderField: k)
@@ -1133,6 +1247,7 @@ public final class XueHuaNaviteBackgroundDownloaderPlugin: NSObject,
         ? TokenBucketThrottle(bytesPerSecond: current.maxBytesPerSecond!) : nil
       let transfer = ActiveTransfer(
         taskId: taskId,
+        generation: expectedGeneration,
         dataTask: dataTask,
         requestedOffset: existingOffset,
         taskThrottle: taskLimiter
@@ -1188,15 +1303,17 @@ public final class XueHuaNaviteBackgroundDownloaderPlugin: NSObject,
       return
     }
 
-    if mp.preallocateFile && state.totalBytes > 0 {
+    Self.writeSidecarMetadata(savePath: record.savePath, metadata: state)
+
+    if state.totalBytes > 0 {
       let existingLen = Self.fileSize(atPath: partPath)
-      if existingLen < state.totalBytes {
+      if existingLen > state.totalBytes || (mp.preallocateFile && existingLen < state.totalBytes) {
         if !writer.preallocate(totalBytes: state.totalBytes) {
           writer.close()
           failTaskLocked(
             record,
             code: "disk_error",
-            message: "Failed to preallocate partial file to \(state.totalBytes) bytes",
+            message: "Failed to resize partial file to \(state.totalBytes) bytes",
             httpStatus: nil,
             recoverable: false
           )
@@ -1208,13 +1325,14 @@ public final class XueHuaNaviteBackgroundDownloaderPlugin: NSObject,
 
     var pendingIndices: [Int] = []
     var initialDownloaded: Int64 = 0
-    for chunk in state.chunks {
+    for (arrIdx, chunk) in state.chunks.enumerated() {
       initialDownloaded += chunk.downloadedBytes
       if !chunk.isCompleted {
+        chunk.retryCount = 0
         if chunk.status == "running" || chunk.status == "failed" {
           chunk.status = "pending"
         }
-        pendingIndices.append(chunk.index)
+        pendingIndices.append(arrIdx)
       }
     }
 
@@ -1295,7 +1413,12 @@ public final class XueHuaNaviteBackgroundDownloaderPlugin: NSObject,
         let rangeEnd = chunk.endByte
         var req = URLRequest(url: requestURL)
         req.httpMethod = "GET"
-        req.timeoutInterval = Double(self.readTimeoutMs) / 1000.0
+        req.timeoutInterval = Double(max(self.connectTimeoutMs, self.readTimeoutMs)) / 1000.0
+        if current.requiresUnmeteredNetwork {
+          req.allowsCellularAccess = false
+          req.allowsExpensiveNetworkAccess = false
+          req.allowsConstrainedNetworkAccess = false
+        }
         req.setValue(self.userAgent, forHTTPHeaderField: "User-Agent")
         for (k, v) in current.headers {
           req.setValue(v, forHTTPHeaderField: k)
@@ -1470,6 +1593,7 @@ public final class XueHuaNaviteBackgroundDownloaderPlugin: NSObject,
           ? TokenBucketThrottle(bytesPerSecond: record.maxBytesPerSecond!) : nil
         let transfer = ActiveTransfer(
           taskId: probe.taskId,
+          generation: taskGenerations[probe.taskId] ?? 0,
           dataTask: probe.dataTask,
           requestedOffset: 0,
           taskThrottle: taskLimiter
@@ -1598,6 +1722,7 @@ public final class XueHuaNaviteBackgroundDownloaderPlugin: NSObject,
       Self.deleteSidecarFiles(savePath: record.savePath)
       record.downloadedBytes = 0
       record.eTag = nil
+      record.lastModified = nil
       completionHandler(.cancel)
       return
     }
@@ -1608,9 +1733,29 @@ public final class XueHuaNaviteBackgroundDownloaderPlugin: NSObject,
     }
 
     let isPartial = (statusCode == 206 && transfer.requestedOffset > 0)
+    var parsedRangeTotal: Int64 = -1
+    if isPartial {
+      let contentRange = httpResp?.value(forHTTPHeaderField: "Content-Range")
+      guard let parsed = Self.parseContentRange(contentRange),
+        parsed.start == transfer.requestedOffset
+      else {
+        try? FileManager.default.removeItem(atPath: record.savePath + ".part")
+        Self.deleteSidecarFiles(savePath: record.savePath)
+        record.downloadedBytes = 0
+        record.eTag = nil
+        record.lastModified = nil
+        transfer.httpStatusCode = 416
+        completionHandler(.cancel)
+        return
+      }
+      parsedRangeTotal = parsed.total
+    }
+
     let expectedContentLength = response.expectedContentLength
     let totalBytes: Int64
-    if expectedContentLength > 0 {
+    if parsedRangeTotal > 0 {
+      totalBytes = parsedRangeTotal
+    } else if expectedContentLength > 0 {
       totalBytes =
         isPartial ? (transfer.requestedOffset + expectedContentLength) : expectedContentLength
     } else {
@@ -1648,14 +1793,25 @@ public final class XueHuaNaviteBackgroundDownloaderPlugin: NSObject,
     if !isPartial || !FileManager.default.fileExists(atPath: partPath) {
       FileManager.default.createFile(atPath: partPath, contents: nil)
     }
-    if let handle = FileHandle(forWritingAtPath: partPath) {
-      if isPartial {
-        _ = try? handle.seekToEnd()
-      } else {
-        try? handle.truncate(atOffset: 0)
-      }
-      transfer.fileHandle = handle
+    guard let handle = FileHandle(forWritingAtPath: partPath) else {
+      transfer.writeError = "Unable to open partial file for writing at \(partPath)"
+      completionHandler(.cancel)
+      return
     }
+    do {
+      if isPartial {
+        try handle.seekToEnd()
+      } else {
+        try handle.truncate(atOffset: 0)
+      }
+    } catch {
+      try? handle.close()
+      transfer.writeError = error.localizedDescription
+      completionHandler(.cancel)
+      return
+    }
+    transfer.fileHandle = handle
+    persistTasksLocked()
 
     transfer.currentBytes = record.downloadedBytes
     transfer.lastEmitBytes = record.downloadedBytes
@@ -1677,13 +1833,13 @@ public final class XueHuaNaviteBackgroundDownloaderPlugin: NSObject,
     dataTask: URLSessionDataTask,
     didReceive data: Data
   ) {
-    stateQueue.async { [weak self] in
-      guard let self = self else { return }
+    stateQueue.sync {
       let tid = dataTask.taskIdentifier
 
       if let ct = self.chunkSessionToContext[tid] {
         guard !ct.stoppedIntentionally,
           !ct.context.aborted,
+          ct.writeError == nil,
           let record = self.tasks[ct.taskId]
         else { return }
 
@@ -1765,15 +1921,19 @@ public final class XueHuaNaviteBackgroundDownloaderPlugin: NSObject,
 
       guard let transfer = self.activeSingleSessions[tid],
         !transfer.stoppedIntentionally,
+        transfer.writeError == nil,
         let record = self.tasks[transfer.taskId]
       else {
         return
       }
 
+      guard let handle = transfer.fileHandle else {
+        transfer.writeError = "Partial file handle is not open"
+        dataTask.cancel()
+        return
+      }
       do {
-        if let handle = transfer.fileHandle {
-          try handle.write(contentsOf: data)
-        }
+        try handle.write(contentsOf: data)
       } catch {
         transfer.writeError = error.localizedDescription
         dataTask.cancel()
@@ -1873,13 +2033,17 @@ public final class XueHuaNaviteBackgroundDownloaderPlugin: NSObject,
       transfer.fileHandle = nil
 
       guard let record = self.tasks[transfer.taskId] else {
-        self.activeTaskIds.remove(transfer.taskId)
+        if self.taskGenerations[transfer.taskId] == transfer.generation {
+          self.activeTaskIds.remove(transfer.taskId)
+        }
         self.scheduleQueueLocked()
         return
       }
 
-      if transfer.stoppedIntentionally {
-        self.activeTaskIds.remove(transfer.taskId)
+      if transfer.stoppedIntentionally || self.taskGenerations[transfer.taskId] != transfer.generation {
+        if self.taskGenerations[transfer.taskId] == transfer.generation {
+          self.activeTaskIds.remove(transfer.taskId)
+        }
         self.scheduleQueueLocked()
         return
       }
@@ -1969,6 +2133,8 @@ public final class XueHuaNaviteBackgroundDownloaderPlugin: NSObject,
         let planned = Self.planChunks(totalBytes: probe.resolvedTotalBytes, config: probe.mp)
         if probe.resolvedTotalBytes >= probe.mp.minFileSizeBytes && planned.count >= 2 {
           record.mimeType = probe.mimeType ?? record.mimeType
+          try? FileManager.default.removeItem(atPath: record.savePath + ".part")
+          Self.deleteSidecarFiles(savePath: record.savePath)
           let state = SidecarMetadata(
             version: 1,
             url: record.url,
@@ -2006,19 +2172,23 @@ public final class XueHuaNaviteBackgroundDownloaderPlugin: NSObject,
       }
 
       if probe.mp.probeStrategy == "headOnly" {
-        if probe.mp.fallbackToSingleStream {
-          startSingleStreamLocked(record: record, requestURL: probe.requestURL)
-        } else {
-          failTaskLocked(
-            record,
-            code: "multipart_not_supported",
-            message: "Server HEAD probe does not support multipart ranges",
-            httpStatus: status > 0 ? status : nil,
-            recoverable: false
-          )
-          scheduleQueueLocked()
+        let isUnsupportedStatus =
+          (200...299).contains(status) || status == 403 || status == 405 || status == 501
+        if isUnsupportedStatus {
+          if probe.mp.fallbackToSingleStream {
+            startSingleStreamLocked(record: record, requestURL: probe.requestURL)
+          } else {
+            failTaskLocked(
+              record,
+              code: "multipart_not_supported",
+              message: "Server HEAD probe does not support multipart ranges",
+              httpStatus: status > 0 ? status : nil,
+              recoverable: false
+            )
+            scheduleQueueLocked()
+          }
+          return
         }
-        return
       }
 
       if status != 0 && !(200...299).contains(status) {
@@ -2064,6 +2234,8 @@ public final class XueHuaNaviteBackgroundDownloaderPlugin: NSObject,
       let planned = Self.planChunks(totalBytes: probe.resolvedTotalBytes, config: probe.mp)
       if probe.resolvedTotalBytes >= probe.mp.minFileSizeBytes && planned.count >= 2 {
         record.mimeType = probe.mimeType ?? record.mimeType
+        try? FileManager.default.removeItem(atPath: record.savePath + ".part")
+        Self.deleteSidecarFiles(savePath: record.savePath)
         let state = SidecarMetadata(
           version: 1,
           url: record.url,
@@ -2126,16 +2298,14 @@ public final class XueHuaNaviteBackgroundDownloaderPlugin: NSObject,
       return
     }
 
-    if let err = error {
-      handleRetryOrFailLocked(
-        record,
-        code: "network_error",
-        message: err.localizedDescription,
-        httpStatus: nil,
-        recoverable: true
-      )
-      scheduleQueueLocked()
-    }
+    handleRetryOrFailLocked(
+      record,
+      code: "network_error",
+      message: error?.localizedDescription ?? "Range probe failed unexpectedly",
+      httpStatus: status > 0 ? status : nil,
+      recoverable: true
+    )
+    scheduleQueueLocked()
   }
 
   /// 处理单个分片传输结束：判定完成、指数退避重试、远端变更重置或触发最终校验。
@@ -2213,8 +2383,11 @@ public final class XueHuaNaviteBackgroundDownloaderPlugin: NSObject,
       ct.chunk.retryCount += 1
       ct.chunk.status = "pending"
       Self.writeSidecarMetadata(savePath: ctx.savePath, metadata: ctx.state)
-      let shift = min(ct.chunk.retryCount - 1, 10)
-      let delayMs = min(ctx.mp.retryMaxDelayMs, ctx.mp.retryBaseDelayMs * Int64(1 << shift))
+      let shift = min(max(0, ct.chunk.retryCount - 1), 6)
+      let factor = Int64(1) << shift
+      let baseMs = max(Int64(1), ctx.mp.retryBaseDelayMs)
+      let maxMs = max(baseMs, ctx.mp.retryMaxDelayMs)
+      let delayMs = (baseMs > maxMs / factor) ? maxMs : min(maxMs, baseMs * factor)
       let delaySec = Double(delayMs) / 1000.0
       stateQueue.asyncAfter(deadline: .now() + delaySec) { [weak self] in
         guard let self = self,
@@ -2222,7 +2395,9 @@ public final class XueHuaNaviteBackgroundDownloaderPlugin: NSObject,
           activeCtx === ctx,
           !activeCtx.aborted
         else { return }
-        activeCtx.pendingChunkIndices.insert(ct.chunk.index, at: 0)
+        if let arrIdx = activeCtx.state.chunks.firstIndex(where: { $0 === ct.chunk }) {
+          activeCtx.pendingChunkIndices.insert(arrIdx, at: 0)
+        }
         self.dispatchNextChunksLocked(ctx: activeCtx)
       }
       return
@@ -2301,97 +2476,81 @@ public final class XueHuaNaviteBackgroundDownloaderPlugin: NSObject,
     let expectedChecksum = record.expectedChecksum
     let checksumAlgorithm = record.checksumAlgorithm
     let expectedFileSize = record.expectedFileSize
+    let chunkBufSize = max(8192, bufferSizeBytes)
 
     checksumQueue.async { [weak self] in
       guard let self = self else { return }
-      let checkStillRunning: () -> Bool = {
-        var valid = false
-        self.stateQueue.sync {
-          valid = (self.tasks[taskId]?.status == "running" && self.taskGenerations[taskId] == generation)
-        }
-        return valid
-      }
-
-      if !checkStillRunning() { return }
       let partSize = Self.fileSize(atPath: partURL.path)
-      if let expSize = expectedFileSize, expSize > 0, partSize != expSize {
-        if !checkStillRunning() { return }
-        try? FileManager.default.removeItem(at: partURL)
-        Self.deleteSidecarFiles(savePath: destURL.path)
-        self.stateQueue.async {
-          if let current = self.tasks[taskId], current.status == "running", self.taskGenerations[taskId] == generation {
-            self.failTaskLocked(
-              current,
-              code: "size_mismatch",
-              message: "File size mismatch: expected \(expSize), got \(partSize)",
-              httpStatus: nil,
-              recoverable: false
-            )
-          }
-          self.scheduleQueueLocked()
-        }
-        return
-      }
-
       var computedHash: String? = nil
       if let expected = expectedChecksum, !expected.isEmpty {
-        computedHash = Self.computeChecksum(fileURL: partURL, algorithm: checksumAlgorithm)
-        if !checkStillRunning() { return }
-        if computedHash?.lowercased() != expected.lowercased() {
-          try? FileManager.default.removeItem(at: partURL)
-          Self.deleteSidecarFiles(savePath: destURL.path)
-          self.stateQueue.async {
-            if let current = self.tasks[taskId], current.status == "running", self.taskGenerations[taskId] == generation {
-              current.computedChecksum = computedHash
-              self.failTaskLocked(
-                current,
-                code: "checksum_mismatch",
-                message: "Checksum mismatch: expected \(expected), got \(computedHash ?? "nil")",
-                httpStatus: nil,
-                recoverable: false
-              )
-            }
-            self.scheduleQueueLocked()
-          }
-          return
+        if expectedFileSize == nil || expectedFileSize! <= 0 || partSize == expectedFileSize! {
+          computedHash = Self.computeChecksum(
+            fileURL: partURL,
+            algorithm: checksumAlgorithm,
+            bufferSize: chunkBufSize
+          )
         }
       }
 
-      if !checkStillRunning() { return }
-      do {
-        try DownloadFileHelper.replaceOrMoveItem(from: partURL, to: destURL)
-        Self.deleteSidecarFiles(savePath: destURL.path)
-      } catch {
-        self.stateQueue.async {
-          if let current = self.tasks[taskId], current.status == "running", self.taskGenerations[taskId] == generation {
-            self.failTaskLocked(
-              current,
-              code: "disk_error",
-              message: error.localizedDescription,
-              httpStatus: nil,
-              recoverable: false
-            )
-          }
-          self.scheduleQueueLocked()
-        }
-        return
-      }
-
-      let finalSize = Self.fileSize(atPath: destURL.path)
       self.stateQueue.async {
         guard let current = self.tasks[taskId],
           current.status == "running",
           self.taskGenerations[taskId] == generation
         else {
-          if self.canceledDeletePartialTaskIds.remove(taskId) != nil || self.tasks[taskId] == nil {
-            try? FileManager.default.removeItem(at: destURL)
-          }
           if self.taskGenerations[taskId] == generation {
             self.activeTaskIds.remove(taskId)
           }
           self.scheduleQueueLocked()
           return
         }
+
+        if let expSize = expectedFileSize, expSize > 0, partSize != expSize {
+          try? FileManager.default.removeItem(at: partURL)
+          Self.deleteSidecarFiles(savePath: destURL.path)
+          self.failTaskLocked(
+            current,
+            code: "size_mismatch",
+            message: "File size mismatch: expected \(expSize), got \(partSize)",
+            httpStatus: nil,
+            recoverable: false
+          )
+          self.scheduleQueueLocked()
+          return
+        }
+
+        if let expected = expectedChecksum, !expected.isEmpty,
+          computedHash?.lowercased() != expected.lowercased()
+        {
+          try? FileManager.default.removeItem(at: partURL)
+          Self.deleteSidecarFiles(savePath: destURL.path)
+          current.computedChecksum = computedHash
+          self.failTaskLocked(
+            current,
+            code: "checksum_mismatch",
+            message: "Checksum mismatch: expected \(expected), got \(computedHash ?? "nil")",
+            httpStatus: nil,
+            recoverable: false
+          )
+          self.scheduleQueueLocked()
+          return
+        }
+
+        do {
+          try DownloadFileHelper.replaceOrMoveItem(from: partURL, to: destURL)
+          Self.deleteSidecarFiles(savePath: destURL.path)
+        } catch {
+          self.failTaskLocked(
+            current,
+            code: "disk_error",
+            message: error.localizedDescription,
+            httpStatus: nil,
+            recoverable: false
+          )
+          self.scheduleQueueLocked()
+          return
+        }
+
+        let finalSize = Self.fileSize(atPath: destURL.path)
         self.activeTaskIds.remove(taskId)
         let now = Self.nowMs()
         current.downloadedBytes = finalSize
@@ -2446,9 +2605,11 @@ public final class XueHuaNaviteBackgroundDownloaderPlugin: NSObject,
       record.updatedAtMs = Self.nowMs()
       emitTaskUpdate(record)
       updateBackgroundKeepAliveLocked()
-      let baseMs = record.retryBaseDelayMs ?? (record.multipartConfig ?? multipartConfig).retryBaseDelayMs
-      let maxMs = (record.multipartConfig ?? multipartConfig).retryMaxDelayMs
-      let delayMs = min(maxMs, baseMs * Int64(1 << min(record.retryCount - 1, 10)))
+      let baseMs = max(Int64(1), record.retryBaseDelayMs ?? (record.multipartConfig ?? multipartConfig).retryBaseDelayMs)
+      let maxMs = max(baseMs, (record.multipartConfig ?? multipartConfig).retryMaxDelayMs)
+      let shift = min(max(0, record.retryCount - 1), 6)
+      let factor = Int64(1) << shift
+      let delayMs = (baseMs > maxMs / factor) ? maxMs : min(maxMs, baseMs * factor)
       record.retryNotBeforeMs = Self.nowMs() + delayMs
       stateQueue.asyncAfter(deadline: .now() + Double(delayMs) / 1000.0) { [weak self] in
         self?.scheduleQueueLocked()
@@ -2864,10 +3025,14 @@ public final class XueHuaNaviteBackgroundDownloaderPlugin: NSObject,
   ///   - fileURL: 待计算文件 URL / Target file URL.
   ///   - algorithm: 哈希算法名 / Algorithm (`md5` or `sha256`).
   /// - Returns: 小写十六进制哈希字符串，失败返回 `nil` / Lowercase hex digest, or `nil`.
-  private static func computeChecksum(fileURL: URL, algorithm: String) -> String? {
+  private static func computeChecksum(
+    fileURL: URL,
+    algorithm: String,
+    bufferSize: Int = 64 * 1024
+  ) -> String? {
     guard let handle = try? FileHandle(forReadingFrom: fileURL) else { return nil }
     defer { try? handle.close() }
-    let chunkSize = 64 * 1024
+    let chunkSize = max(8192, bufferSize)
     do {
       if algorithm.lowercased() == "md5" {
         var hasher = Insecure.MD5()

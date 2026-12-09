@@ -15,7 +15,7 @@ internal class NetworkConstraintChecker(
     private val sdkIntProvider: () -> Int
 ) {
     /**
-     * 检查当前活跃网络是否为非计费网络（修复仅检查 TRANSPORT_WIFI 忽略计费热点的缺陷）。
+     * 检查当前活跃网络是否具备互联网能力且为非计费网络。
      */
     fun isUnmeteredNetworkAvailable(): Boolean {
         val cm = contextProvider().getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
@@ -23,10 +23,8 @@ internal class NetworkConstraintChecker(
         if (sdkIntProvider() >= Build.VERSION_CODES.M) {
             val activeNetwork = cm.activeNetwork ?: return false
             val caps = cm.getNetworkCapabilities(activeNetwork) ?: return false
-            if (caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED)) {
-                return true
-            }
-            return !cm.isActiveNetworkMetered
+            return caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) &&
+                caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED)
         }
         return !cm.isActiveNetworkMetered
     }

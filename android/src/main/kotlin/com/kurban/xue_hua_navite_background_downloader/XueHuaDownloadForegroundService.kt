@@ -51,9 +51,12 @@ open class XueHuaDownloadForegroundService : Service() {
             return START_NOT_STICKY
         }
 
-        val channelId = intent.getStringExtra(EXTRA_CHANNEL_ID) ?: DEFAULT_CHANNEL_ID
-        val channelName = intent.getStringExtra(EXTRA_CHANNEL_NAME) ?: DEFAULT_CHANNEL_NAME
-        val activeCount = intent.getIntExtra(EXTRA_ACTIVE_COUNT, 1)
+        val (channelId, channelName, activeCount) = synchronized(stateLock) {
+            val chId = pendingChannelId ?: intent.getStringExtra(EXTRA_CHANNEL_ID) ?: DEFAULT_CHANNEL_ID
+            val chName = pendingChannelName ?: intent.getStringExtra(EXTRA_CHANNEL_NAME) ?: DEFAULT_CHANNEL_NAME
+            val count = if (pendingActiveCount > 0) pendingActiveCount else intent.getIntExtra(EXTRA_ACTIVE_COUNT, 1)
+            Triple(chId, chName, count)
+        }
 
         ensureChannel(channelId, channelName)
         val notification = buildSummaryNotification(channelId, activeCount)
@@ -225,6 +228,9 @@ open class XueHuaDownloadForegroundService : Service() {
         private var stopPending: Boolean = false
         private var lastStartId: Int = -1
         private var activeService: XueHuaDownloadForegroundService? = null
+        private var pendingChannelId: String? = null
+        private var pendingChannelName: String? = null
+        private var pendingActiveCount: Int = 0
 
         internal fun defaultDispatcher(context: Context): ServiceDispatcher =
             DefaultServiceDispatcher(context.applicationContext)
@@ -237,26 +243,44 @@ open class XueHuaDownloadForegroundService : Service() {
             dispatcher: ServiceDispatcher
         ) {
             if (shouldRun && activeCount > 0) {
-                val runningService = synchronized(stateLock) {
+                var runningService: XueHuaDownloadForegroundService? = null
+                var shouldStartService = false
+                synchronized(stateLock) {
+                    pendingChannelId = channelId
+                    pendingChannelName = channelName
+                    pendingActiveCount = activeCount
                     stopPending = false
-                    isRequested = true
                     if (isForegroundRunning && activeService != null) {
-                        activeService
-                    } else {
-                        null
+                        isRequested = true
+                        runningService = activeService
+                    } else if (!isRequested) {
+                        isRequested = true
+                        shouldStartService = true
                     }
+                    // When isRequested == true && !isForegroundRunning, startService was already
+                    // dispatched; only update pending counts for onStartCommand to pick up.
                 }
-                if (runningService != null) {
-                    runningService.updateSummaryNotification(channelId, channelName, activeCount)
+                val svc = runningService
+                if (svc != null) {
+                    mainThreadPoster(Runnable {
+                        val canUpdate = synchronized(stateLock) {
+                            isRequested && isForegroundRunning && activeService === svc
+                        }
+                        if (canUpdate) {
+                            svc.updateSummaryNotification(channelId, channelName, activeCount)
+                        }
+                    })
                     return
                 }
-                try {
-                    dispatcher.startService(channelId, channelName, activeCount)
-                } catch (_: Throwable) {
-                    synchronized(stateLock) {
-                        if (!isForegroundRunning) {
-                            isRequested = false
-                            stopPending = false
+                if (shouldStartService) {
+                    try {
+                        dispatcher.startService(channelId, channelName, activeCount)
+                    } catch (_: Throwable) {
+                        synchronized(stateLock) {
+                            if (!isForegroundRunning) {
+                                isRequested = false
+                                stopPending = false
+                            }
                         }
                     }
                 }
@@ -268,6 +292,7 @@ open class XueHuaDownloadForegroundService : Service() {
             var fallbackStopService = false
 
             synchronized(stateLock) {
+                pendingActiveCount = 0
                 if (!isRequested && !isForegroundRunning) {
                     return
                 }
@@ -327,6 +352,9 @@ open class XueHuaDownloadForegroundService : Service() {
                 stopPending = false
                 lastStartId = -1
                 activeService = null
+                pendingChannelId = null
+                pendingChannelName = null
+                pendingActiveCount = 0
             }
             mainThreadPoster = { mainHandler.post(it) }
         }

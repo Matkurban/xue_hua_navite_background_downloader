@@ -9,8 +9,16 @@ find_package(PkgConfig REQUIRED)
 pkg_check_modules(CURL QUIET IMPORTED_TARGET libcurl)
 
 list(APPEND PLUGIN_SOURCES
+  "concurrency/bandwidth_limiter.cc"
+  "concurrency/connection_permit_pool.cc"
+  "concurrency/scoped_worker_finish.cc"
   "engine/linux_downloader_engine.cc"
+  "models/chunk_record.cc"
+  "models/linux_task_record.cc"
+  "models/multipart_config_record.cc"
+  "models/sidecar_metadata.cc"
   "storage/download_file_helper.cc"
+  "storage/task_persistence_store.cc"
   "xue_hua_navite_background_downloader_plugin.cc"
 )
 
@@ -22,7 +30,11 @@ apply_standard_settings(${PLUGIN_NAME})
 
 set_target_properties(${PLUGIN_NAME} PROPERTIES
   CXX_VISIBILITY_PRESET hidden)
-target_compile_definitions(${PLUGIN_NAME} PRIVATE FLUTTER_PLUGIN_IMPL)
+target_compile_features(${PLUGIN_NAME} PRIVATE cxx_std_17)
+target_compile_definitions(${PLUGIN_NAME} PRIVATE
+  FLUTTER_PLUGIN_IMPL
+  _FILE_OFFSET_BITS=64
+)
 
 target_include_directories(${PLUGIN_NAME} INTERFACE
   "${CMAKE_CURRENT_SOURCE_DIR}/include")
@@ -66,6 +78,8 @@ add_executable(${TEST_RUNNER}
   ${PLUGIN_SOURCES}
 )
 apply_standard_settings(${TEST_RUNNER})
+target_compile_features(${TEST_RUNNER} PRIVATE cxx_std_17)
+target_compile_definitions(${TEST_RUNNER} PRIVATE _FILE_OFFSET_BITS=64)
 target_include_directories(${TEST_RUNNER} PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
 target_link_libraries(${TEST_RUNNER} PRIVATE flutter)
 target_link_libraries(${TEST_RUNNER} PRIVATE PkgConfig::GTK)

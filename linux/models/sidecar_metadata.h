@@ -7,6 +7,8 @@
 
 #include "models/chunk_record.h"
 
+namespace xue_hua_linux_downloader {
+
 /**
  * @brief `.part.meta` Sidecar 分片元数据持久化结构 / Sidecar metadata persisted in `.part.meta`.
  */
@@ -19,26 +21,9 @@ struct SidecarMetadata {
   std::vector<ChunkRecord> chunks;
 
   /** @brief 校验 URL 与分片连续覆盖 `[0, total_bytes - 1]` / Validates URL and contiguous ranges. */
-  bool IsValidFor(const std::string& expected_url) const {
-    if (url != expected_url || total_bytes <= 0 || chunks.empty()) return false;
-    int64_t expected_start = 0;
-    int expected_index = 0;
-    for (const auto& c : chunks) {
-      if (c.index != expected_index) {
-        return false;
-      }
-      ++expected_index;
-      if (c.start_byte != expected_start || c.end_byte < c.start_byte) {
-        return false;
-      }
-      if (c.downloaded_bytes < 0 || c.downloaded_bytes > c.TotalBytes()) {
-        return false;
-      }
-      expected_start = c.end_byte + 1;
-    }
-    return expected_start == total_bytes;
-  }
+  bool IsValidFor(const std::string& expected_url) const;
 };
 
+}  // namespace xue_hua_linux_downloader
 
 #endif  // FLUTTER_PLUGIN_XUE_HUA_NAVITE_BACKGROUND_DOWNLOADER_MODELS_SIDECAR_METADATA_H_
