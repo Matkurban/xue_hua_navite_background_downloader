@@ -318,7 +318,7 @@ void main() {
       'DownloaderConfig defaults, map round-trip, and order-independent defaultHeaders == / hashCode',
       () {
         const defaults = DownloaderConfig();
-        expect(defaults.userAgent, 'XueHuaNativeBackgroundDownloader/1.1.0');
+        expect(defaults.userAgent, 'XueHuaNativeBackgroundDownloader/1.2.0');
         expect(defaults.maxTotalConnections, 12);
         expect(defaults.maxBytesPerSecond, 0);
         expect(defaults.bufferSizeBytes, 64 * 1024);

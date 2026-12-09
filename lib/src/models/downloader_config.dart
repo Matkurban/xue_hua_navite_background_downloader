@@ -34,7 +34,7 @@ class DownloaderConfig {
     this.enableNotifications = true,
     this.notificationChannelId = 'xue_hua_background_downloader',
     this.notificationChannelName = 'Background Downloads',
-    this.userAgent = 'XueHuaNativeBackgroundDownloader/1.1.0',
+    this.userAgent = 'XueHuaNativeBackgroundDownloader/1.2.0',
     this.defaultHeaders = const <String, String>{},
     this.autoResumeOnStartup = false,
     this.multipartConfig = const MultipartDownloadConfig(),
@@ -240,7 +240,7 @@ class DownloaderConfig {
           map['notificationChannelName'] as String? ?? 'Background Downloads',
       userAgent:
           map['userAgent'] as String? ??
-          'XueHuaNativeBackgroundDownloader/1.1.0',
+          'XueHuaNativeBackgroundDownloader/1.2.0',
       defaultHeaders: rawHeaders is Map<Object?, Object?>
           ? rawHeaders.map(
               (k, v) => MapEntry(k.toString(), v?.toString() ?? ''),

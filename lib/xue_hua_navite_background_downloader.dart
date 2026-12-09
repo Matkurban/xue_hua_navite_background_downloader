@@ -1,11 +1,19 @@
 library;
 
 export 'src/models/download_chunk.dart';
-export 'src/models/download_enums.dart';
+export 'src/models/download_error.dart';
+export 'src/models/download_notification_config.dart';
 export 'src/models/download_request.dart';
 export 'src/models/download_task.dart';
 export 'src/models/downloader_capabilities.dart';
 export 'src/models/downloader_config.dart';
+export 'src/models/enums/checksum_algorithm.dart';
+export 'src/models/enums/download_chunk_status.dart';
+export 'src/models/enums/download_conflict_resolution.dart';
+export 'src/models/enums/download_http_method.dart';
+export 'src/models/enums/download_priority.dart';
+export 'src/models/enums/download_status.dart';
+export 'src/models/enums/multipart_probe_strategy.dart';
 export 'src/models/multipart_download_config.dart';
 export 'xue_hua_navite_background_downloader_method_channel.dart';
 export 'xue_hua_navite_background_downloader_platform_interface.dart';

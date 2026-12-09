@@ -1,3 +1,18 @@
+## 1.2.0
+
+* Cross-platform bug fixes (Android, iOS, macOS, Windows, Linux):
+  - Fixed `autoResumeOnStartup: true` failing to resume tasks interrupted on startup across all five platforms.
+  - Fixed `uniqueName` concurrent path collisions by checking existing target files, `.part`, `.part.meta`, and paths reserved by non-terminal tasks (including worker-side conflict resolution on Windows and Linux).
+  - Hardened `sanitizeFileName` against `"."`, `".."`, path traversal, ASCII control characters, and Windows trailing dots/spaces, with strict save-directory containment checks.
+  - Enforced RFC 9110 `If-Range` strong validator rules across all platforms (rejecting weak `W/` ETags and falling back to `Last-Modified`), plus `SidecarMetadata` chunk index continuity validation.
+* Platform-specific fixes & packaging updates:
+  - Android: resolved multipart pause/cancel AB-BA deadlock, premature `RandomAccessFile` closure, `.part.meta` resurrection, and `pauseInternal`/`scheduleQueue` races; updated `mockito-core` to `5.18.0` and removed deprecated `package` attribute from `AndroidManifest.xml`.
+  - iOS & macOS: guarded `UNUserNotificationCenter.current()` on macOS outside `.app` bundles, stripped sensitive headers on cross-origin redirects, enforced retry backoff (`retryNotBeforeMs`), detected single-stream premature EOF, switched finalization to atomic `replaceItemAt`, and declared required disk-space/file-timestamp APIs in `PrivacyInfo.xcprivacy`.
+  - Windows: removed all C++ `try`/`catch` and throwing `std::sto*` calls for `/D_HAS_EXCEPTIONS=0` and `/W4 /WX` compliance.
+  - Linux: decoupled GObject bridge from `LinuxDownloaderEngine` and extracted all curl callback contexts.
+* Architecture & version sync:
+  - Refactored `lib/` and all five native platforms (main and test sources) to strict One-Type-Per-File layered architecture with 100% backward-compatible public APIs and updated default `User-Agent` to `XueHuaNativeBackgroundDownloader/1.2.0`.
+
 ## 1.1.1
 
   - Expanded automated test coverage with Dart v1.1.0 model/enum unit tests (`MultipartDownloadConfig`, `DownloadChunk`, `DownloaderConfig`, `DownloadRequest`, legacy `DownloadTask.fromMap`, and wire enum fallbacks), 7 deterministic Android JUnit 5 local-`HttpServer` multipart tests, and `example/integration_test` local-`HttpServer` parallel multipart, pause/resume, and fallback tests.

@@ -161,59 +161,28 @@ int PriorityLevel(const std::string& p) {
 }
 
 /**
- * @brief 清理文件名中的非法字符 / Sanitizes illegal filename characters.
+ * @brief 清理文件名中的非法字符与控制字符 / Sanitizes illegal filename and control characters.
  */
 std::string SanitizeFileName(const std::string& name) {
-  std::string out = name;
-  for (char& c : out) {
-    if (c == '\\' || c == '/' || c == ':' || c == '*' || c == '?' ||
-        c == '"' || c == '<' || c == '>' || c == '|') {
-      c = '_';
-    }
-  }
-  if (out.empty()) {
-    return "download_" + std::to_string(NowMs()) + ".bin";
-  }
-  return out;
+  return DownloadFileHelper::SanitizeFileName(name, NowMs());
 }
 
 /**
  * @brief 从 URL 路径推断文件名 / Infers filename from URL path.
  */
 std::string InferFileNameFromUrl(const std::string& url) {
-  auto qpos = url.find('?');
-  std::string clean = (qpos == std::string::npos) ? url : url.substr(0, qpos);
-  auto slash = clean.find_last_of('/');
-  if (slash != std::string::npos && slash + 1 < clean.size()) {
-    return SanitizeFileName(clean.substr(slash + 1));
-  }
-  return "download_" + std::to_string(NowMs()) + ".bin";
+  return DownloadFileHelper::InferFileNameFromUrl(url, NowMs());
 }
 
 /**
- * @brief 按冲突策略解析目标路径（uniqueName 同时避开 .part 与 .part.meta） / Resolves destination path avoiding .part and .part.meta.
+ * @brief 按冲突策略解析目标路径（uniqueName 避开成品、.part、.part.meta 与并发任务路径） / Resolves destination path.
  */
 fs::path ResolveDestinationPath(const fs::path& dir,
                                 const std::string& file_name,
-                                const std::string& conflict_resolution) {
-  fs::path initial = dir / fs::u8path(file_name);
-  if (conflict_resolution != "uniqueName" || !fs::exists(initial)) {
-    return initial;
-  }
-  fs::path stem = initial.stem();
-  fs::path ext = initial.extension();
-  int counter = 1;
-  while (true) {
-    std::string candidate_name =
-        stem.u8string() + " (" + std::to_string(counter) + ")" + ext.u8string();
-    fs::path candidate = dir / fs::u8path(candidate_name);
-    fs::path part = fs::u8path(candidate.u8string() + ".part");
-    fs::path meta = fs::u8path(candidate.u8string() + ".part.meta");
-    if (!fs::exists(candidate) && !fs::exists(part) && !fs::exists(meta)) {
-      return candidate;
-    }
-    counter++;
-  }
+                                const std::string& conflict_resolution,
+                                const std::set<std::string>& reserved_paths) {
+  return DownloadFileHelper::ResolveDestinationPath(
+      dir, file_name, conflict_resolution, reserved_paths, NowMs());
 }
 
 /**
@@ -388,24 +357,30 @@ bool ParseContentRange(const std::string& header,
   auto dash = lower.find('-', pos);
   auto slash = lower.find('/', dash == std::string::npos ? pos : dash + 1);
   if (dash == std::string::npos || slash == std::string::npos) return false;
-  try {
-    int64_t start = std::stoll(lower.substr(pos, dash - pos));
-    int64_t end = std::stoll(lower.substr(dash + 1, slash - dash - 1));
-    std::string tail = lower.substr(slash + 1);
-    while (!tail.empty() && std::isspace(static_cast<unsigned char>(tail.front()))) {
-      tail.erase(tail.begin());
-    }
-    while (!tail.empty() && std::isspace(static_cast<unsigned char>(tail.back()))) {
-      tail.pop_back();
-    }
-    int64_t total = (tail == "*" || tail.empty()) ? -1 : std::stoll(tail);
-    if (out_start) *out_start = start;
-    if (out_end) *out_end = end;
-    if (out_total) *out_total = total;
-    return start >= 0 && end >= start;
-  } catch (...) {
+  int64_t start = 0;
+  int64_t end = 0;
+  if (!DownloadFileHelper::TryParseInt64(lower.substr(pos, dash - pos), &start) ||
+      !DownloadFileHelper::TryParseInt64(
+          lower.substr(dash + 1, slash - dash - 1), &end)) {
     return false;
   }
+  std::string tail = lower.substr(slash + 1);
+  while (!tail.empty() && std::isspace(static_cast<unsigned char>(tail.front()))) {
+    tail.erase(tail.begin());
+  }
+  while (!tail.empty() && std::isspace(static_cast<unsigned char>(tail.back()))) {
+    tail.pop_back();
+  }
+  int64_t total = -1;
+  if (tail != "*" && !tail.empty()) {
+    if (!DownloadFileHelper::TryParseInt64(tail, &total)) {
+      return false;
+    }
+  }
+  if (out_start) *out_start = start;
+  if (out_end) *out_end = end;
+  if (out_total) *out_total = total;
+  return start >= 0 && end >= start;
 }
 
 /**
@@ -428,11 +403,8 @@ int64_t ParseTotalFromContentRange(const std::string& header) {
     tail.pop_back();
   }
   if (tail == "*" || tail.empty()) return -1;
-  try {
-    return std::stoll(tail);
-  } catch (...) {
-    return -1;
-  }
+  int64_t parsed = -1;
+  return DownloadFileHelper::TryParseInt64(tail, &parsed) ? parsed : -1;
 }
 
 /**
@@ -501,33 +473,33 @@ bool ReadSidecarMetadata(const std::string& save_path, SidecarMetadata* out) {
   std::string col;
   while (std::getline(ss, col, '\t')) hdr.push_back(col);
   if (hdr.size() < 6) return false;
-  try {
-    SidecarMetadata meta;
-    meta.version = 1;
-    meta.url = hdr[1];
-    meta.total_bytes = std::stoll(hdr[2]);
-    meta.etag = hdr[3];
-    meta.last_modified = hdr[4];
-    while (std::getline(ifs, line)) {
-      if (line.rfind("C\t", 0) != 0) continue;
-      std::vector<std::string> cols;
-      std::stringstream css(line);
-      while (std::getline(css, col, '\t')) cols.push_back(col);
-      if (cols.size() < 7) continue;
-      ChunkRecord c;
-      c.index = std::stoi(cols[1]);
-      c.start_byte = std::stoll(cols[2]);
-      c.end_byte = std::stoll(cols[3]);
-      c.downloaded_bytes = std::stoll(cols[4]);
-      c.status = cols[5];
-      c.retry_count = std::stoi(cols[6]);
-      meta.chunks.push_back(c);
-    }
-    *out = std::move(meta);
-    return true;
-  } catch (...) {
+  SidecarMetadata meta;
+  meta.version = 1;
+  meta.url = hdr[1];
+  if (!DownloadFileHelper::TryParseInt64(hdr[2], &meta.total_bytes)) {
     return false;
   }
+  meta.etag = hdr[3];
+  meta.last_modified = hdr[4];
+  while (std::getline(ifs, line)) {
+    if (line.rfind("C\t", 0) != 0) continue;
+    std::vector<std::string> cols;
+    std::stringstream css(line);
+    while (std::getline(css, col, '\t')) cols.push_back(col);
+    if (cols.size() < 7) continue;
+    ChunkRecord c;
+    if (!DownloadFileHelper::TryParseInt(cols[1], &c.index) ||
+        !DownloadFileHelper::TryParseInt64(cols[2], &c.start_byte) ||
+        !DownloadFileHelper::TryParseInt64(cols[3], &c.end_byte) ||
+        !DownloadFileHelper::TryParseInt64(cols[4], &c.downloaded_bytes) ||
+        !DownloadFileHelper::TryParseInt(cols[6], &c.retry_count)) {
+      return false;
+    }
+    c.status = cols[5];
+    meta.chunks.push_back(c);
+  }
+  *out = std::move(meta);
+  return true;
 }
 
 /**
@@ -619,7 +591,12 @@ flutter::EncodableMap ChunkRecord::ToMap() const {
 bool SidecarMetadata::IsValidFor(const std::string& expected_url) const {
   if (url != expected_url || total_bytes <= 0 || chunks.empty()) return false;
   int64_t expected_start = 0;
+  int expected_index = 0;
   for (const auto& c : chunks) {
+    if (c.index != expected_index) {
+      return false;
+    }
+    ++expected_index;
     if (c.start_byte != expected_start || c.end_byte < c.start_byte) {
       return false;
     }
@@ -763,11 +740,11 @@ flutter::EncodableMap TaskRecord::ToMap() const {
 
 // --- ConnectionPermitPool & BandwidthLimiter ---
 
-XueHuaNaviteBackgroundDownloaderPlugin::ConnectionPermitPool::
+ConnectionPermitPool::
     ConnectionPermitPool(int initial_max)
     : max_permits_(std::clamp(initial_max, 1, 64)) {}
 
-void XueHuaNaviteBackgroundDownloaderPlugin::ConnectionPermitPool::
+void ConnectionPermitPool::
     UpdateMaxPermits(int new_max) {
   {
     std::lock_guard<std::mutex> lock(mu_);
@@ -776,7 +753,7 @@ void XueHuaNaviteBackgroundDownloaderPlugin::ConnectionPermitPool::
   cv_.notify_all();
 }
 
-bool XueHuaNaviteBackgroundDownloaderPlugin::ConnectionPermitPool::Acquire(
+bool ConnectionPermitPool::Acquire(
     const std::shared_ptr<WorkerControl>& control,
     const std::atomic<bool>& shutting_down,
     const std::atomic<bool>* abort_flag) {
@@ -796,7 +773,7 @@ bool XueHuaNaviteBackgroundDownloaderPlugin::ConnectionPermitPool::Acquire(
   return true;
 }
 
-void XueHuaNaviteBackgroundDownloaderPlugin::ConnectionPermitPool::Release() {
+void ConnectionPermitPool::Release() {
   {
     std::lock_guard<std::mutex> lock(mu_);
     if (in_use_ > 0) --in_use_;
@@ -804,13 +781,13 @@ void XueHuaNaviteBackgroundDownloaderPlugin::ConnectionPermitPool::Release() {
   cv_.notify_all();
 }
 
-XueHuaNaviteBackgroundDownloaderPlugin::BandwidthLimiter::BandwidthLimiter(
+BandwidthLimiter::BandwidthLimiter(
     int64_t bytes_per_sec)
     : bytes_per_sec_((std::max<int64_t>)(0, bytes_per_sec)),
       available_tokens_(static_cast<double>((std::max<int64_t>)(0, bytes_per_sec))),
       last_refill_ms_(NowMs()) {}
 
-void XueHuaNaviteBackgroundDownloaderPlugin::BandwidthLimiter::UpdateRate(
+void BandwidthLimiter::UpdateRate(
     int64_t new_rate) {
   std::lock_guard<std::mutex> lock(mu_);
   const int64_t clamped = (std::max<int64_t>)(0, new_rate);
@@ -819,7 +796,7 @@ void XueHuaNaviteBackgroundDownloaderPlugin::BandwidthLimiter::UpdateRate(
   last_refill_ms_ = NowMs();
 }
 
-void XueHuaNaviteBackgroundDownloaderPlugin::BandwidthLimiter::Consume(
+void BandwidthLimiter::Consume(
     int64_t bytes,
     const std::shared_ptr<WorkerControl>& control,
     const std::atomic<bool>& shutting_down,
@@ -849,7 +826,7 @@ void XueHuaNaviteBackgroundDownloaderPlugin::BandwidthLimiter::Consume(
 
 // --- WorkerControl ---
 
-bool XueHuaNaviteBackgroundDownloaderPlugin::WorkerControl::AttachRequest(
+bool WorkerControl::AttachRequest(
     void* req) {
   std::lock_guard<std::mutex> lock(request_mutex);
   if (stopped.load() || req == nullptr) {
@@ -859,7 +836,7 @@ bool XueHuaNaviteBackgroundDownloaderPlugin::WorkerControl::AttachRequest(
   return true;
 }
 
-void XueHuaNaviteBackgroundDownloaderPlugin::WorkerControl::
+void WorkerControl::
     DetachAndCloseRequest(void* req) {
   if (!req) return;
   bool found = false;
@@ -876,7 +853,7 @@ void XueHuaNaviteBackgroundDownloaderPlugin::WorkerControl::
   }
 }
 
-void XueHuaNaviteBackgroundDownloaderPlugin::WorkerControl::
+void WorkerControl::
     DisconnectAllRequests() {
   std::vector<void*> to_close;
   {
@@ -888,7 +865,7 @@ void XueHuaNaviteBackgroundDownloaderPlugin::WorkerControl::
   }
 }
 
-void XueHuaNaviteBackgroundDownloaderPlugin::WorkerControl::Cancel(
+void WorkerControl::Cancel(
     bool delete_partial) {
   if (delete_partial) {
     delete_partial_on_exit.store(true);
@@ -924,14 +901,14 @@ void XueHuaNaviteBackgroundDownloaderPlugin::RegisterWithRegistrar(
   auto handler = std::make_unique<
       flutter::StreamHandlerFunctions<flutter::EncodableValue>>(
       [plugin_ptr](
-          const flutter::EncodableValue* arguments,
+          const flutter::EncodableValue* /*arguments*/,
           std::unique_ptr<flutter::EventSink<flutter::EncodableValue>>&& events)
           -> std::unique_ptr<flutter::StreamHandlerError<flutter::EncodableValue>> {
         std::lock_guard<std::mutex> lock(plugin_ptr->sink_mutex_);
         plugin_ptr->event_sink_ = std::move(events);
         return nullptr;
       },
-      [plugin_ptr](const flutter::EncodableValue* arguments)
+      [plugin_ptr](const flutter::EncodableValue* /*arguments*/)
           -> std::unique_ptr<flutter::StreamHandlerError<flutter::EncodableValue>> {
         std::lock_guard<std::mutex> lock(plugin_ptr->sink_mutex_);
         plugin_ptr->event_sink_.reset();
@@ -990,7 +967,7 @@ void XueHuaNaviteBackgroundDownloaderPlugin::HandleMethodCall(
           50, GetIntArg(*args, "progressUpdateIntervalMs", 250));
       enable_notifications_ = GetBoolArg(*args, "enableNotifications", true);
       user_agent_ = GetStringArg(
-          *args, "userAgent", "XueHuaNativeBackgroundDownloader/1.1.0");
+          *args, "userAgent", "XueHuaNativeBackgroundDownloader/1.2.0");
       auto_resume_on_startup_ = GetBoolArg(*args, "autoResumeOnStartup", false);
 
       auto hit = args->find(flutter::EncodableValue("defaultHeaders"));
@@ -1023,6 +1000,25 @@ void XueHuaNaviteBackgroundDownloaderPlugin::HandleMethodCall(
       check_disk_space_ = GetBoolArg(*args, "checkDiskSpace", true);
       max_redirects_ =
           std::clamp(GetIntArg(*args, "maxRedirects", 10), 0, 30);
+
+      if (auto_resume_on_startup_ && !startup_interrupted_task_ids_.empty()) {
+        std::set<std::string> interrupted = std::move(startup_interrupted_task_ids_);
+        startup_interrupted_task_ids_.clear();
+        bool resumed_any = false;
+        const int64_t now = NowMs();
+        for (const auto& id : interrupted) {
+          auto it = tasks_.find(id);
+          if (it != tasks_.end() && it->second.status == "paused") {
+            it->second.status = "queued";
+            it->second.updated_at_ms = now;
+            EmitTaskUpdate(it->second);
+            resumed_any = true;
+          }
+        }
+        if (resumed_any) {
+          PersistTasksLocked();
+        }
+      }
 
       ScheduleQueueLocked();
     }
@@ -1430,7 +1426,9 @@ TaskRecord XueHuaNaviteBackgroundDownloaderPlugin::CreateOrResetTaskLocked(
   }
 
   std::string conflict = GetStringArg(args, "conflictResolution", "overwrite");
-  fs::path final_path = ResolveDestinationPath(dir_path, file_name, conflict);
+  startup_interrupted_task_ids_.erase(task_id);
+  fs::path final_path = ResolveDestinationPath(
+      dir_path, file_name, conflict, ReservedTaskPathsLocked(task_id));
   fs::remove(fs::u8path(final_path.u8string() + ".part"), ec);
   DeleteSidecarFiles(final_path.u8string());
 
@@ -1523,6 +1521,7 @@ TaskRecord XueHuaNaviteBackgroundDownloaderPlugin::CreateOrResetTaskLocked(
 TaskRecord* XueHuaNaviteBackgroundDownloaderPlugin::PauseLocked(
     const std::string& task_id,
     std::vector<std::shared_ptr<WorkerControl>>* controls_to_cancel) {
+  startup_interrupted_task_ids_.erase(task_id);
   auto it = tasks_.find(task_id);
   if (it == tasks_.end()) return nullptr;
   TaskRecord& rec = it->second;
@@ -1549,6 +1548,7 @@ TaskRecord* XueHuaNaviteBackgroundDownloaderPlugin::PauseLocked(
 
 TaskRecord* XueHuaNaviteBackgroundDownloaderPlugin::ResumeLocked(
     const std::string& task_id) {
+  startup_interrupted_task_ids_.erase(task_id);
   auto it = tasks_.find(task_id);
   if (it == tasks_.end()) return nullptr;
   TaskRecord& rec = it->second;
@@ -1567,6 +1567,7 @@ TaskRecord* XueHuaNaviteBackgroundDownloaderPlugin::ResumeLocked(
 TaskRecord* XueHuaNaviteBackgroundDownloaderPlugin::CancelLocked(
     const std::string& task_id, bool delete_partial,
     std::vector<std::shared_ptr<WorkerControl>>* controls_to_cancel) {
+  startup_interrupted_task_ids_.erase(task_id);
   auto it = tasks_.find(task_id);
   if (it == tasks_.end()) return nullptr;
   TaskRecord& rec = it->second;
@@ -1607,6 +1608,7 @@ TaskRecord* XueHuaNaviteBackgroundDownloaderPlugin::CancelLocked(
 TaskRecord* XueHuaNaviteBackgroundDownloaderPlugin::RetryLocked(
     const std::string& task_id,
     std::vector<std::shared_ptr<WorkerControl>>* controls_to_cancel) {
+  startup_interrupted_task_ids_.erase(task_id);
   auto it = tasks_.find(task_id);
   if (it == tasks_.end()) return nullptr;
   TaskRecord& rec = it->second;
@@ -1650,6 +1652,7 @@ TaskRecord* XueHuaNaviteBackgroundDownloaderPlugin::RetryLocked(
 bool XueHuaNaviteBackgroundDownloaderPlugin::RemoveTaskLocked(
     const std::string& task_id, bool delete_file,
     std::vector<std::shared_ptr<WorkerControl>>* controls_to_cancel) {
+  startup_interrupted_task_ids_.erase(task_id);
   auto stop_it = active_stop_flags_.find(task_id);
   if (stop_it != active_stop_flags_.end()) {
     stop_it->second->delete_partial_on_exit.store(true);
@@ -1738,12 +1741,7 @@ void XueHuaNaviteBackgroundDownloaderPlugin::EraseActiveControlLocked(
 void XueHuaNaviteBackgroundDownloaderPlugin::RunDownloadWorker(
     std::string task_id, std::shared_ptr<WorkerControl> control,
     std::shared_ptr<std::atomic<bool>> finished_flag) {
-  struct ScopedFinish {
-    std::shared_ptr<std::atomic<bool>> flag;
-    ~ScopedFinish() {
-      if (flag) flag->store(true);
-    }
-  } scoped_finish{finished_flag};
+  ScopedWorkerFinish scoped_finish{finished_flag};
 
   TaskRecord snapshot;
   std::string user_agent;
@@ -1820,6 +1818,22 @@ void XueHuaNaviteBackgroundDownloaderPlugin::RunDownloadWorker(
     } else if (snapshot.conflict_resolution == "fail") {
       fail_and_exit("file_exists", "Destination file already exists", 0, false);
       return;
+    } else if (snapshot.conflict_resolution == "uniqueName") {
+      std::lock_guard<std::mutex> lock(state_mutex_);
+      fs::path unique = ResolveDestinationPath(
+          fs::u8path(snapshot.save_directory), snapshot.file_name, "uniqueName",
+          ReservedTaskPathsLocked(task_id));
+      snapshot.file_name = unique.filename().u8string();
+      snapshot.save_path = unique.u8string();
+      dest_path = unique;
+      part_path = fs::u8path(snapshot.save_path + ".part");
+      auto it = tasks_.find(task_id);
+      if (it != tasks_.end()) {
+        it->second.file_name = snapshot.file_name;
+        it->second.save_path = snapshot.save_path;
+        it->second.updated_at_ms = NowMs();
+        PersistTasksLocked();
+      }
     }
   }
 
@@ -1852,7 +1866,7 @@ void XueHuaNaviteBackgroundDownloaderPlugin::RunDownloadWorker(
     return;
   }
 
-  auto open_request = [&](HINTERNET hSession, HINTERNET hConnect,
+  auto open_request = [&](HINTERNET /*hSession*/, HINTERNET hConnect,
                           const std::string& verb,
                           const std::map<std::string, std::string>& extra_hdrs,
                           const std::string& body) -> HINTERNET {
@@ -1949,7 +1963,10 @@ void XueHuaNaviteBackgroundDownloaderPlugin::RunDownloadWorker(
         std::map<std::string, std::string> extra;
         if (existing_offset > 0) {
           extra["Range"] = "bytes=" + std::to_string(existing_offset) + "-";
-          if (!snapshot.etag.empty()) extra["If-Range"] = snapshot.etag;
+          const std::string validator =
+              DownloadFileHelper::SelectIfRangeValidator(
+                  snapshot.etag, snapshot.last_modified);
+          if (!validator.empty()) extra["If-Range"] = validator;
         }
         hReq = open_request(hSession, hConnect, snapshot.method, extra,
                             snapshot.post_body);
@@ -2230,7 +2247,8 @@ void XueHuaNaviteBackgroundDownloaderPlugin::RunDownloadWorker(
                              std::to_string(chunk.end_byte);
             if (effective_mp.validate_range_consistency) {
               const std::string validator =
-                  !state.etag.empty() ? state.etag : state.last_modified;
+                  DownloadFileHelper::SelectIfRangeValidator(
+                      state.etag, state.last_modified);
               if (!validator.empty()) extra["If-Range"] = validator;
             }
 
@@ -3091,36 +3109,53 @@ void XueHuaNaviteBackgroundDownloaderPlugin::LoadPersistedTasksLocked() {
       cols.push_back(col);
     }
     if (cols.size() < 12) continue;
-    try {
-      TaskRecord r;
-      r.task_id = cols[0];
-      r.url = cols[1];
-      r.save_directory = cols[2];
-      r.file_name = cols[3];
-      r.save_path = cols[4];
-      r.status = cols[5];
-      if (r.status == "running" || r.status == "queued") {
-        r.status = auto_resume_on_startup_ ? "queued" : "paused";
+    TaskRecord r;
+    r.task_id = cols[0];
+    r.url = cols[1];
+    r.save_directory = cols[2];
+    r.file_name = cols[3];
+    r.save_path = cols[4];
+    r.status = cols[5];
+    if (r.status == "running" || r.status == "queued") {
+      if (auto_resume_on_startup_) {
+        r.status = "queued";
+      } else {
+        r.status = "paused";
+        startup_interrupted_task_ids_.insert(r.task_id);
       }
-      r.group = cols[6];
-      r.priority = cols[7];
-      r.downloaded_bytes = std::stoll(cols[8]);
-      r.total_bytes = std::stoll(cols[9]);
-      r.progress = (r.total_bytes > 0)
-                       ? std::clamp(static_cast<double>(r.downloaded_bytes) /
-                                        static_cast<double>(r.total_bytes),
-                                    0.0, 1.0)
-                       : 0.0;
-      r.created_at_ms = std::stoll(cols[10]);
-      r.updated_at_ms = std::stoll(cols[11]);
-      if (r.status != "completed") {
-        SyncDownloadedBytesFromDiskLocked(&r);
-      }
-      tasks_[r.task_id] = r;
-    } catch (const std::exception&) {
+    }
+    r.group = cols[6];
+    r.priority = cols[7];
+    if (!DownloadFileHelper::TryParseInt64(cols[8], &r.downloaded_bytes) ||
+        !DownloadFileHelper::TryParseInt64(cols[9], &r.total_bytes) ||
+        !DownloadFileHelper::TryParseInt64(cols[10], &r.created_at_ms) ||
+        !DownloadFileHelper::TryParseInt64(cols[11], &r.updated_at_ms)) {
       continue;
     }
+    r.progress = (r.total_bytes > 0)
+                     ? std::clamp(static_cast<double>(r.downloaded_bytes) /
+                                      static_cast<double>(r.total_bytes),
+                                  0.0, 1.0)
+                     : 0.0;
+    if (r.status != "completed") {
+      SyncDownloadedBytesFromDiskLocked(&r);
+    }
+    tasks_[r.task_id] = r;
   }
+}
+
+std::set<std::string>
+XueHuaNaviteBackgroundDownloaderPlugin::ReservedTaskPathsLocked(
+    const std::string& exclude_task_id) const {
+  std::set<std::string> reserved;
+  for (const auto& kv : tasks_) {
+    if (kv.first == exclude_task_id) continue;
+    const std::string& st = kv.second.status;
+    if (st == "completed" || st == "canceled" || st == "failed") continue;
+    reserved.insert(
+        DownloadFileHelper::NormalizePathKey(fs::u8path(kv.second.save_path)));
+  }
+  return reserved;
 }
 
 std::string XueHuaNaviteBackgroundDownloaderPlugin::GetPersistenceFilePath()

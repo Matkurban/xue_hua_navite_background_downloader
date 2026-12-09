@@ -1,4 +1,4 @@
-import 'download_enums.dart';
+import 'enums/download_chunk_status.dart';
 
 /// 单个下载分片的可观测状态快照模型。
 ///

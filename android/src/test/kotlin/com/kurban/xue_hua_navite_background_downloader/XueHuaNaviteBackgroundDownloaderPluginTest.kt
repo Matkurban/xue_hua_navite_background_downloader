@@ -2,11 +2,15 @@ package com.kurban.xue_hua_navite_background_downloader
 
 import android.Manifest
 import android.app.Activity
-import android.app.Notification
 import android.app.Service
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import com.kurban.xue_hua_navite_background_downloader.service.ServiceDispatcher
+import com.kurban.xue_hua_navite_background_downloader.support.LocalHttpRequest
+import com.kurban.xue_hua_navite_background_downloader.support.LocalTestHttpServer
+import com.kurban.xue_hua_navite_background_downloader.support.RecordingDispatcher
+import com.kurban.xue_hua_navite_background_downloader.support.TestableForegroundService
 import io.flutter.embedding.engine.plugins.FlutterPlugin
 import io.flutter.embedding.engine.plugins.activity.ActivityPluginBinding
 import io.flutter.plugin.common.EventChannel
@@ -73,7 +77,7 @@ internal class XueHuaNaviteBackgroundDownloaderPluginTest {
         plugin.mainThreadPoster = { it.run() }
 
         val recordedEvents = mutableListOf<String>()
-        plugin.foregroundServiceDispatcher = object : XueHuaDownloadForegroundService.ServiceDispatcher {
+        plugin.foregroundServiceDispatcher = object : ServiceDispatcher {
             override fun startService(channelId: String, channelName: String, activeCount: Int) {
                 recordedEvents.add("start:$activeCount")
             }
@@ -1153,68 +1157,7 @@ internal class XueHuaNaviteBackgroundDownloaderPluginTest {
         throw AssertionError("Task $taskId did not download $minBytes bytes in ${timeoutMs}ms")
     }
 
-    /**
-     * 基于标准 `java.net.ServerSocket` 的轻量级本地 HTTP/1.1 测试服务器与请求上下文。
-     *
-     * Lightweight loopback HTTP/1.1 test server built on standard `java.net.ServerSocket`
-     * (compatible with Android JVM unit test classpath without `jdk.httpserver`).
-     */
-    private class LocalHttpRequest(
-        val method: String,
-        val path: String,
-        val headers: Map<String, String>,
-        private val out: OutputStream
-    ) {
-        /**
-         * 发送 HTTP/1.1 状态行、响应头并通过回调写出响应体。
-         *
-         * Writes HTTP/1.1 status line, headers, and optional response body via [bodyWriter].
-         */
-        fun sendResponse(
-            statusCode: Int,
-            statusText: String,
-            headers: Map<String, String>,
-            contentLength: Long,
-            bodyWriter: ((OutputStream) -> Unit)? = null
-        ) {
-            val sb = StringBuilder()
-            sb.append("HTTP/1.1 ").append(statusCode).append(' ').append(statusText).append("\r\n")
-            sb.append("Connection: close\r\n")
-            if (contentLength >= 0L) {
-                sb.append("Content-Length: ").append(contentLength).append("\r\n")
-            }
-            for ((k, v) in headers) {
-                sb.append(k).append(": ").append(v).append("\r\n")
-            }
-            sb.append("\r\n")
-            out.write(sb.toString().toByteArray(Charsets.ISO_8859_1))
-            out.flush()
-            bodyWriter?.invoke(out)
-            out.flush()
-        }
-    }
 
-    /**
-     * 轻量级本地循环测试 HTTP 服务器。
-     *
-     * Lightweight loopback test HTTP server exposing [address] and [stop].
-     */
-    private class LocalTestHttpServer(
-        private val serverSocket: ServerSocket,
-        private val executor: java.util.concurrent.ExecutorService
-    ) {
-        val address: java.net.InetSocketAddress =
-            java.net.InetSocketAddress("127.0.0.1", serverSocket.localPort)
-        private val running = AtomicBoolean(true)
-
-        fun isRunning(): Boolean = running.get()
-
-        fun stop() {
-            running.set(false)
-            runCatching { serverSocket.close() }
-            runCatching { executor.shutdownNow() }
-        }
-    }
 
     /**
      * 在 127.0.0.1 随机端口启动带多线程执行器的本地 HTTP 测试服务器。
@@ -1457,53 +1400,221 @@ internal class XueHuaNaviteBackgroundDownloaderPluginTest {
         return intent
     }
 
-    private class RecordingDispatcher : XueHuaDownloadForegroundService.ServiceDispatcher {
-        val events = mutableListOf<String>()
-
-        override fun startService(channelId: String, channelName: String, activeCount: Int) {
-            events.add("start:$activeCount")
+    @Test
+    fun autoResumeOnStartup_true_resumesStartupInterruptedTasks() {
+        val payload = deterministicBytes(48 * 1024, seed = 77)
+        val expectedHash = sha256Hex(payload)
+        val server = startLocalServer { req ->
+            serveBytesWithRange(req, payload, supportRange = true, etag = "\"v-autoresume\"")
         }
+        val plugin1 = createConfiguredTestPlugin()
+        val saveDir = File(tempDir, "autoresume_dir").apply { mkdirs() }
+        val url = "http://127.0.0.1:${server.address.port}/resume.bin"
+        try {
+            val taskFile = File(tempDir, "xue_hua_downloader_tasks.json")
+            val savePath = File(saveDir, "resume.bin").absolutePath
+            val persistedJson = """
+                {
+                  "tasks": [
+                    {
+                      "taskId": "startup_1",
+                      "url": "$url",
+                      "saveDirectory": "${saveDir.absolutePath}",
+                      "fileName": "resume.bin",
+                      "savePath": "$savePath",
+                      "status": "running",
+                      "group": "default",
+                      "priority": "normal",
+                      "conflictResolution": "overwrite",
+                      "method": "GET",
+                      "downloadedBytes": 0,
+                      "totalBytes": ${payload.size},
+                      "progress": 0.0,
+                      "retryCount": 0,
+                      "maxRetries": 2,
+                      "supportsResume": true,
+                      "allowPause": true,
+                      "requiresUnmeteredNetwork": false,
+                      "checksumAlgorithm": "sha256",
+                      "createdAtMs": 1000,
+                      "updatedAtMs": 1000,
+                      "headers": {},
+                      "metadata": {},
+                      "notificationConfig": {"enabled": false, "showProgress": false}
+                    }
+                  ]
+                }
+            """.trimIndent()
+            taskFile.writeText(persistedJson)
 
-        override fun stopService() {
-            events.add("stop")
+            val plugin2 = createConfiguredTestPlugin()
+            plugin2.loadPersistedTasks()
+            val before = invokeMethod(plugin2, "getTask", mapOf("taskId" to "startup_1")) as Map<*, *>
+            assertEquals("paused", before["status"])
+
+            invokeMethod(
+                plugin2,
+                "configure",
+                mapOf(
+                    "autoResumeOnStartup" to true,
+                    "enableNotifications" to false,
+                    "maxConcurrentTasks" to 2,
+                    "multipartConfig" to mapOf("enabled" to false)
+                )
+            )
+            val terminal = waitForTerminalTask(plugin2, "startup_1", timeoutMs = 15_000L)
+            assertEquals("completed", terminal["status"])
+            assertEquals(expectedHash, sha256Hex(File(savePath).readBytes()))
+            shutdownTestResources(plugin2, server)
+        } finally {
+            shutdownTestResources(plugin1, server)
         }
     }
 
-    private class TestableForegroundService(
-        private val throwOnStartForeground: Boolean = false
-    ) : XueHuaDownloadForegroundService() {
-        val lifecycleCalls = mutableListOf<String>()
-
-        override fun ensureChannel(channelId: String, channelName: String) {
-            // No-op in JVM unit test.
+    @Test
+    fun uniqueName_concurrentEnqueueAll_assignsDistinctPaths() {
+        val payload = deterministicBytes(32 * 1024, seed = 88)
+        val server = startLocalServer { req ->
+            serveBytesWithRange(req, payload, supportRange = true, etag = "\"v-unique\"")
         }
+        val plugin = createConfiguredTestPlugin()
+        val saveDir = File(tempDir, "unique_dir").apply { mkdirs() }
+        val url = "http://127.0.0.1:${server.address.port}/dup.bin"
+        try {
+            invokeMethod(
+                plugin,
+                "configure",
+                mapOf(
+                    "enableNotifications" to false,
+                    "maxConcurrentTasks" to 3,
+                    "multipartConfig" to mapOf("enabled" to false)
+                )
+            )
+            @Suppress("UNCHECKED_CAST")
+            val created = invokeMethod(
+                plugin,
+                "enqueueAll",
+                mapOf(
+                    "requests" to listOf(
+                        mapOf(
+                            "taskId" to "u1",
+                            "url" to url,
+                            "saveDirectory" to saveDir.absolutePath,
+                            "fileName" to "dup.bin",
+                            "conflictResolution" to "uniqueName",
+                            "notificationConfig" to mapOf("enabled" to false, "showProgress" to false)
+                        ),
+                        mapOf(
+                            "taskId" to "u2",
+                            "url" to url,
+                            "saveDirectory" to saveDir.absolutePath,
+                            "fileName" to "dup.bin",
+                            "conflictResolution" to "uniqueName",
+                            "notificationConfig" to mapOf("enabled" to false, "showProgress" to false)
+                        )
+                    )
+                )
+            ) as List<Map<*, *>>
+            assertEquals(2, created.size)
+            val path1 = created[0]["savePath"] as String
+            val path2 = created[1]["savePath"] as String
+            assertTrue(path1 != path2, "Expected distinct paths for concurrent uniqueName tasks")
 
-        override fun buildSummaryNotification(channelId: String, activeCount: Int): Notification {
-            return Mockito.mock(Notification::class.java)
+            val t1 = waitForTerminalTask(plugin, "u1", timeoutMs = 15_000L)
+            val t2 = waitForTerminalTask(plugin, "u2", timeoutMs = 15_000L)
+            assertEquals("completed", t1["status"])
+            assertEquals("completed", t2["status"])
+            assertEquals(payload.size.toLong(), File(path1).length())
+            assertEquals(payload.size.toLong(), File(path2).length())
+        } finally {
+            shutdownTestResources(plugin, server)
         }
+    }
 
-        override fun startForegroundCompat(notification: Notification) {
-            if (throwOnStartForeground) {
-                lifecycleCalls.add("startForeground:throws")
-                throw SecurityException("Simulated foreground service start restriction")
-            }
-            lifecycleCalls.add("startForeground")
+    @Test
+    fun sanitizeFileName_parentTraversalAndControlChars_keptInsideSaveDir() {
+        val payload = deterministicBytes(8 * 1024, seed = 91)
+        val server = startLocalServer { req ->
+            serveBytesWithRange(req, payload, supportRange = true, etag = "\"v-safe\"")
         }
-
-        override fun updateSummaryNotification(
-            channelId: String,
-            channelName: String,
-            activeCount: Int
-        ) {
-            lifecycleCalls.add("updateNotification($activeCount)")
+        val plugin = createConfiguredTestPlugin()
+        val saveDir = File(tempDir, "safe_dir").apply { mkdirs() }
+        val url = "http://127.0.0.1:${server.address.port}/file"
+        try {
+            invokeMethod(
+                plugin,
+                "configure",
+                mapOf("enableNotifications" to false, "multipartConfig" to mapOf("enabled" to false))
+            )
+            val created = invokeMethod(
+                plugin,
+                "enqueue",
+                mapOf(
+                    "taskId" to "traversal_1",
+                    "url" to url,
+                    "saveDirectory" to saveDir.absolutePath,
+                    "fileName" to "..",
+                    "notificationConfig" to mapOf("enabled" to false, "showProgress" to false)
+                )
+            ) as Map<*, *>
+            val savePath = created["savePath"] as String
+            val canonicalSave = File(savePath).canonicalPath
+            val canonicalDir = saveDir.canonicalPath
+            assertTrue(
+                canonicalSave.startsWith("$canonicalDir${File.separator}"),
+                "Resolved path $canonicalSave must stay inside $canonicalDir"
+            )
+            val terminal = waitForTerminalTask(plugin, "traversal_1", timeoutMs = 15_000L)
+            assertEquals("completed", terminal["status"])
+        } finally {
+            shutdownTestResources(plugin, server)
         }
+    }
 
-        override fun stopForegroundCompat() {
-            lifecycleCalls.add("stopForeground")
+    @Test
+    fun weakETag_notSentInIfRangeHeader() {
+        val payload = deterministicBytes(240 * 1024, seed = 99)
+        val seenIfRange = CopyOnWriteArrayList<String>()
+        val server = startLocalServer { req ->
+            req.headers["if-range"]?.let { seenIfRange.add(it) }
+            serveBytesWithRange(req, payload, supportRange = true, etag = "W/\"weak-etag-1\"")
         }
-
-        override fun stopSelfWithStartId(startId: Int) {
-            lifecycleCalls.add("stopSelf($startId)")
+        val plugin = createConfiguredTestPlugin()
+        val saveDir = File(tempDir, "weak_etag_dir").apply { mkdirs() }
+        val url = "http://127.0.0.1:${server.address.port}/weak.bin"
+        try {
+            invokeMethod(
+                plugin,
+                "configure",
+                mapOf(
+                    "enableNotifications" to false,
+                    "multipartConfig" to mapOf(
+                        "enabled" to true,
+                        "threadsPerTask" to 3,
+                        "minFileSizeBytes" to 64 * 1024,
+                        "minChunkSizeBytes" to 32 * 1024
+                    )
+                )
+            )
+            invokeMethod(
+                plugin,
+                "enqueue",
+                mapOf(
+                    "taskId" to "weak_1",
+                    "url" to url,
+                    "saveDirectory" to saveDir.absolutePath,
+                    "fileName" to "weak.bin",
+                    "notificationConfig" to mapOf("enabled" to false, "showProgress" to false)
+                )
+            )
+            val terminal = waitForTerminalTask(plugin, "weak_1", timeoutMs = 15_000L)
+            assertEquals("completed", terminal["status"])
+            assertTrue(
+                seenIfRange.none { it.startsWith("W/", ignoreCase = true) },
+                "Weak ETag must never be sent in If-Range: $seenIfRange"
+            )
+        } finally {
+            shutdownTestResources(plugin, server)
         }
     }
 }

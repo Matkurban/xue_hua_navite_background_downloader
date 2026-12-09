@@ -26,7 +26,7 @@ public final class XueHuaNaviteBackgroundDownloaderPlugin: NSObject,
   /// Shared singleton instance of the macOS downloader plugin.
   public static let shared = XueHuaNaviteBackgroundDownloaderPlugin()
 
-  private static let defaultUserAgent = "XueHuaNativeBackgroundDownloader/1.1.0"
+  private static let defaultUserAgent = "XueHuaNativeBackgroundDownloader/1.2.0"
 
   private var methodChannel: FlutterMethodChannel?
   private var eventChannel: FlutterEventChannel?
@@ -75,6 +75,7 @@ public final class XueHuaNaviteBackgroundDownloaderPlugin: NSObject,
   private var activeTaskIds: Set<String> = []
   private var taskGenerations: [String: UInt64] = [:]
   private var canceledDeletePartialTaskIds: Set<String> = []
+  private var startupInterruptedTaskIds: Set<String> = []
   private var activeSingleSessions: [Int: ActiveTransfer] = [:]
   private var taskIdToSingleSessionId: [String: Int] = [:]
   private var activeProbes: [Int: ActiveProbeTransfer] = [:]
@@ -141,10 +142,8 @@ public final class XueHuaNaviteBackgroundDownloaderPlugin: NSObject,
     registrar.addMethodCallDelegate(instance, channel: methodChannel)
     eventChannel.setStreamHandler(instance)
 
-    let center = UNUserNotificationCenter.current()
-    if center.delegate !== instance {
-      instance.previousNotificationDelegate = center.delegate
-      center.delegate = instance
+    DownloadNotificationHelper.installDelegateIfSupported(instance) { prev in
+      instance.previousNotificationDelegate = prev
     }
   }
 
@@ -247,6 +246,24 @@ public final class XueHuaNaviteBackgroundDownloaderPlugin: NSObject,
         )
         self.checkDiskSpace = args["checkDiskSpace"] as? Bool ?? true
         self.maxRedirects = min(30, max(0, args["maxRedirects"] as? Int ?? 10))
+        if self.autoResumeOnStartup && !self.startupInterruptedTaskIds.isEmpty {
+          let interruptedIds = self.startupInterruptedTaskIds
+          self.startupInterruptedTaskIds.removeAll()
+          var resumedAny = false
+          let now = Self.nowMs()
+          for id in interruptedIds {
+            if let rec = self.tasks[id], rec.status == "paused" {
+              rec.status = "queued"
+              rec.retryNotBeforeMs = 0
+              rec.updatedAtMs = now
+              self.emitTaskUpdate(rec)
+              resumedAny = true
+            }
+          }
+          if resumedAny {
+            self.persistTasksLocked()
+          }
+        }
         self.drainConnectionWaitersLocked()
         self.scheduleQueueLocked()
         DispatchQueue.main.async { result(nil) }
@@ -271,12 +288,8 @@ public final class XueHuaNaviteBackgroundDownloaderPlugin: NSObject,
       ])
 
     case "requestNotificationPermission":
-      UNUserNotificationCenter.current().requestAuthorization(
-        options: [.alert, .sound, .badge]
-      ) { granted, _ in
-        DispatchQueue.main.async {
-          result(granted)
-        }
+      DownloadNotificationHelper.requestAuthorization { granted in
+        result(granted)
       }
 
     case "enqueue":
@@ -605,15 +618,17 @@ public final class XueHuaNaviteBackgroundDownloaderPlugin: NSObject,
     let rawFileName = (args["fileName"] as? String)?.trimmingCharacters(
       in: .whitespacesAndNewlines
     )
+    startupInterruptedTaskIds.remove(taskId)
     let initialName =
       (rawFileName?.isEmpty == false)
-      ? Self.sanitizeFileName(rawFileName!)
-      : Self.inferFileName(from: url)
+      ? DownloadFileHelper.sanitizeFileName(rawFileName!)
+      : DownloadFileHelper.inferFileName(from: url)
     let conflict = args["conflictResolution"] as? String ?? "overwrite"
-    let resolvedURL = Self.resolveDestinationURL(
+    let resolvedURL = DownloadFileHelper.resolveDestinationURL(
       dir: dirURL,
       fileName: initialName,
-      conflictResolution: conflict
+      conflictResolution: conflict,
+      reservedPaths: reservedTaskPathsLocked(excluding: taskId)
     )
     if let prevPath = previousSavePath, prevPath != resolvedURL.path {
       try? FileManager.default.removeItem(atPath: prevPath + ".part")
@@ -704,6 +719,7 @@ public final class XueHuaNaviteBackgroundDownloaderPlugin: NSObject,
   /// - Parameter taskId: 任务唯一 ID / Task identifier.
   /// - Returns: 更新后的任务记录 / Updated [TaskRecord], or `nil`.
   private func pauseLocked(taskId: String) -> TaskRecord? {
+    startupInterruptedTaskIds.remove(taskId)
     guard let record = tasks[taskId] else { return nil }
     guard record.status == "running" || record.status == "queued" else { return record }
 
@@ -727,12 +743,14 @@ public final class XueHuaNaviteBackgroundDownloaderPlugin: NSObject,
   /// - Parameter taskId: 任务唯一 ID / Task identifier.
   /// - Returns: 更新后的任务记录 / Updated [TaskRecord], or `nil`.
   private func resumeLocked(taskId: String) -> TaskRecord? {
+    startupInterruptedTaskIds.remove(taskId)
     guard let record = tasks[taskId] else { return nil }
     guard record.status == "paused" || record.status == "failed" else { return record }
 
     syncDownloadedBytesFromDiskLocked(record)
 
     record.status = "queued"
+    record.retryNotBeforeMs = 0
     record.error = nil
     record.activeChunkCount = 0
     record.updatedAtMs = Self.nowMs()
@@ -750,6 +768,7 @@ public final class XueHuaNaviteBackgroundDownloaderPlugin: NSObject,
   ///   - deletePartialFile: 是否删除临时文件 / Whether to delete partial files.
   /// - Returns: 更新后的任务记录 / Updated [TaskRecord], or `nil`.
   private func cancelLocked(taskId: String, deletePartialFile: Bool) -> TaskRecord? {
+    startupInterruptedTaskIds.remove(taskId)
     guard let record = tasks[taskId] else { return nil }
     if record.status == "completed" || record.status == "canceled" {
       return record
@@ -785,6 +804,7 @@ public final class XueHuaNaviteBackgroundDownloaderPlugin: NSObject,
   /// - Parameter taskId: 任务唯一 ID / Task identifier.
   /// - Returns: 更新后的任务记录 / Updated [TaskRecord], or `nil`.
   private func retryLocked(taskId: String) -> TaskRecord? {
+    startupInterruptedTaskIds.remove(taskId)
     guard let record = tasks[taskId] else { return nil }
     stopActiveTransfersLocked(taskId: taskId, flushMeta: true)
     canceledDeletePartialTaskIds.remove(taskId)
@@ -806,6 +826,7 @@ public final class XueHuaNaviteBackgroundDownloaderPlugin: NSObject,
 
     record.status = "queued"
     record.retryCount = 0
+    record.retryNotBeforeMs = 0
     record.error = nil
     record.bytesPerSecond = 0.0
     record.estimatedRemainingMs = -1
@@ -825,6 +846,7 @@ public final class XueHuaNaviteBackgroundDownloaderPlugin: NSObject,
   ///   - deleteFile: 是否删除已下载目标文件 / Whether to delete the destination file.
   /// - Returns: 移除成功返回 `true` / `true` if removed.
   private func removeTaskLocked(taskId: String, deleteFile: Bool) -> Bool {
+    startupInterruptedTaskIds.remove(taskId)
     stopActiveTransfersLocked(taskId: taskId, flushMeta: false)
     canceledDeletePartialTaskIds.insert(taskId)
     guard let removed = tasks.removeValue(forKey: taskId) else { return false }
@@ -850,8 +872,11 @@ public final class XueHuaNaviteBackgroundDownloaderPlugin: NSObject,
       return
     }
 
+    let now = Self.nowMs()
     let candidates = tasks.values
-      .filter { $0.status == "queued" && !isTaskActiveLocked($0.taskId) }
+      .filter {
+        $0.status == "queued" && !isTaskActiveLocked($0.taskId) && $0.retryNotBeforeMs <= now
+      }
       .sorted {
         let p0 = Self.priorityLevel($0.priority)
         let p1 = Self.priorityLevel($1.priority)
@@ -911,13 +936,15 @@ public final class XueHuaNaviteBackgroundDownloaderPlugin: NSObject,
         return
 
       case "uniqueName":
-        let unique = Self.resolveDestinationURL(
+        let unique = DownloadFileHelper.resolveDestinationURL(
           dir: URL(fileURLWithPath: record.saveDirectory, isDirectory: true),
           fileName: record.fileName,
-          conflictResolution: "uniqueName"
+          conflictResolution: "uniqueName",
+          reservedPaths: reservedTaskPathsLocked(excluding: record.taskId)
         )
         record.fileName = unique.lastPathComponent
         record.savePath = unique.path
+        persistTasksLocked()
 
       default:
         break
@@ -1090,8 +1117,11 @@ public final class XueHuaNaviteBackgroundDownloaderPlugin: NSObject,
       urlRequest.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
       if existingOffset > 0 {
         urlRequest.setValue("bytes=\(existingOffset)-", forHTTPHeaderField: "Range")
-        if let eTag = current.eTag, !eTag.isEmpty {
-          urlRequest.setValue(eTag, forHTTPHeaderField: "If-Range")
+        if let validator = DownloadFileHelper.selectIfRangeValidator(
+          eTag: current.eTag,
+          lastModified: current.lastModified
+        ) {
+          urlRequest.setValue(validator, forHTTPHeaderField: "If-Range")
         }
       }
       if current.method.uppercased() == "POST", let body = current.postBody, !body.isEmpty {
@@ -1273,8 +1303,10 @@ public final class XueHuaNaviteBackgroundDownloaderPlugin: NSObject,
         req.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
         req.setValue("bytes=\(rangeStart)-\(rangeEnd)", forHTTPHeaderField: "Range")
         if activeCtx.mp.validateRangeConsistency,
-          let validator = activeCtx.state.eTag ?? activeCtx.state.lastModified,
-          !validator.isEmpty
+          let validator = DownloadFileHelper.selectIfRangeValidator(
+            eTag: activeCtx.state.eTag,
+            lastModified: activeCtx.state.lastModified
+          )
         {
           req.setValue(validator, forHTTPHeaderField: "If-Range")
         }
@@ -1321,7 +1353,11 @@ public final class XueHuaNaviteBackgroundDownloaderPlugin: NSObject,
         completionHandler(nil)
       } else {
         self.redirectCounts[task.taskIdentifier] = currentCount + 1
-        completionHandler(request)
+        let sanitized = DownloadFileHelper.stripSensitiveHeadersIfCrossOrigin(
+          originalURL: task.originalRequest?.url,
+          redirectRequest: request
+        )
+        completionHandler(sanitized)
       }
     }
   }
@@ -1899,6 +1935,18 @@ public final class XueHuaNaviteBackgroundDownloaderPlugin: NSObject,
         return
       }
 
+      if record.totalBytes > 0 && transfer.currentBytes < record.totalBytes {
+        self.handleRetryOrFailLocked(
+          record,
+          code: "premature_eof",
+          message: "Transfer ended prematurely: received \(transfer.currentBytes) of \(record.totalBytes) bytes",
+          httpStatus: status > 0 ? status : nil,
+          recoverable: true
+        )
+        self.scheduleQueueLocked()
+        return
+      }
+
       self.finalizeCompletedFileLocked(record: record)
     }
   }
@@ -2311,10 +2359,7 @@ public final class XueHuaNaviteBackgroundDownloaderPlugin: NSObject,
 
       if !checkStillRunning() { return }
       do {
-        if FileManager.default.fileExists(atPath: destURL.path) {
-          try FileManager.default.removeItem(at: destURL)
-        }
-        try FileManager.default.moveItem(at: partURL, to: destURL)
+        try DownloadFileHelper.replaceOrMoveItem(from: partURL, to: destURL)
         Self.deleteSidecarFiles(savePath: destURL.path)
       } catch {
         self.stateQueue.async {
@@ -2404,6 +2449,7 @@ public final class XueHuaNaviteBackgroundDownloaderPlugin: NSObject,
       let baseMs = record.retryBaseDelayMs ?? (record.multipartConfig ?? multipartConfig).retryBaseDelayMs
       let maxMs = (record.multipartConfig ?? multipartConfig).retryMaxDelayMs
       let delayMs = min(maxMs, baseMs * Int64(1 << min(record.retryCount - 1, 10)))
+      record.retryNotBeforeMs = Self.nowMs() + delayMs
       stateQueue.asyncAfter(deadline: .now() + Double(delayMs) / 1000.0) { [weak self] in
         self?.scheduleQueueLocked()
       }
@@ -2490,31 +2536,10 @@ public final class XueHuaNaviteBackgroundDownloaderPlugin: NSObject,
   ///
   /// - Parameter record: 任务记录 / Target [TaskRecord].
   private func postNotificationIfNeeded(for record: TaskRecord) {
-    guard enableNotifications && record.notificationConfig.enabled else { return }
-    let content = UNMutableNotificationContent()
-    content.title =
-      (record.notificationConfig.title?.isEmpty == false)
-      ? record.notificationConfig.title!
-      : record.fileName
-
-    switch record.status {
-    case "completed":
-      let tpl = record.notificationConfig.completedBody ?? "Download complete: {fileName}"
-      content.body = tpl.replacingOccurrences(of: "{fileName}", with: record.fileName)
-      content.sound = .default
-    case "failed":
-      let tpl = record.notificationConfig.failedBody ?? "Download failed: {fileName}"
-      content.body = tpl.replacingOccurrences(of: "{fileName}", with: record.fileName)
-    default:
-      return
-    }
-
-    let request = UNNotificationRequest(
-      identifier: "xue_hua_dl_\(record.taskId)",
-      content: content,
-      trigger: nil
+    DownloadNotificationHelper.postIfNeeded(
+      enableNotifications: enableNotifications,
+      for: record
     )
-    UNUserNotificationCenter.current().add(request, withCompletionHandler: nil)
   }
 
   // MARK: - Persistence & Sidecar Metadata
@@ -2541,12 +2566,7 @@ public final class XueHuaNaviteBackgroundDownloaderPlugin: NSObject,
   ///   - savePath: 目标文件绝对路径 / Target file path.
   ///   - metadata: 分片元数据 / [SidecarMetadata] to write.
   private static func writeSidecarMetadata(savePath: String, metadata: SidecarMetadata) {
-    let dict = metadata.toMap()
-    guard JSONSerialization.isValidJSONObject(dict),
-      let data = try? JSONSerialization.data(withJSONObject: dict, options: [])
-    else { return }
-    let metaURL = URL(fileURLWithPath: savePath + ".part.meta")
-    try? data.write(to: metaURL, options: .atomic)
+    SidecarMetadataStore.write(savePath: savePath, meta: metadata)
   }
 
   /// 读取并解析 `<savePath>.part.meta` 分片元数据。
@@ -2556,11 +2576,7 @@ public final class XueHuaNaviteBackgroundDownloaderPlugin: NSObject,
   /// - Parameter savePath: 目标文件绝对路径 / Target file path.
   /// - Returns: 解析后的 [SidecarMetadata]，不存在或损坏时返回 `nil` / Parsed metadata or `nil`.
   private static func readSidecarMetadata(savePath: String) -> SidecarMetadata? {
-    let metaURL = URL(fileURLWithPath: savePath + ".part.meta")
-    guard let data = try? Data(contentsOf: metaURL),
-      let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
-    else { return nil }
-    return SidecarMetadata(from: obj)
+    SidecarMetadataStore.read(savePath: savePath)
   }
 
   /// 删除指定路径对应的 `.part.meta` 与 `.part.meta.tmp` 文件。
@@ -2569,8 +2585,23 @@ public final class XueHuaNaviteBackgroundDownloaderPlugin: NSObject,
   ///
   /// - Parameter savePath: 目标文件绝对路径 / Target file path.
   private static func deleteSidecarFiles(savePath: String) {
-    try? FileManager.default.removeItem(atPath: savePath + ".part.meta")
-    try? FileManager.default.removeItem(atPath: savePath + ".part.meta.tmp")
+    SidecarMetadataStore.delete(savePath: savePath)
+  }
+
+  /// 收集任务表中所有未终结任务已占用的规范化路径（不区分大小写），避免并发 `uniqueName` 冲突。
+  ///
+  /// Collects case-insensitive standardized paths held by all non-terminal tasks (excluding [excludedTaskId]).
+  private func reservedTaskPathsLocked(excluding excludedTaskId: String?) -> Set<String> {
+    var reserved: Set<String> = []
+    for (id, rec) in tasks {
+      if id == excludedTaskId { continue }
+      if rec.status == "completed" || rec.status == "canceled" || rec.status == "failed" {
+        continue
+      }
+      let normalized = URL(fileURLWithPath: rec.savePath).standardizedFileURL.path.lowercased()
+      reserved.insert(normalized)
+    }
+    return reserved
   }
 
   /// 同步磁盘进度到任务记录（严格优先汇总 `.part.meta` 分片进度，避免预分配进度虚高）。
@@ -2659,7 +2690,12 @@ public final class XueHuaNaviteBackgroundDownloaderPlugin: NSObject,
     for item in array {
       let record = TaskRecord(from: item)
       if record.status == "running" || record.status == "queued" {
-        record.status = autoResumeOnStartup ? "queued" : "paused"
+        if autoResumeOnStartup {
+          record.status = "queued"
+        } else {
+          record.status = "paused"
+          startupInterruptedTaskIds.insert(record.taskId)
+        }
         record.bytesPerSecond = 0.0
         record.estimatedRemainingMs = -1
         record.activeChunkCount = 0
@@ -2820,72 +2856,6 @@ public final class XueHuaNaviteBackgroundDownloaderPlugin: NSObject,
     return dir
   }
 
-  /// 清理文件名中的非法字符。
-  ///
-  /// Sanitizes a filename by replacing illegal path characters.
-  ///
-  /// - Parameter name: 原始文件名 / Raw filename.
-  /// - Returns: 清理后的安全文件名 / Sanitized filename.
-  private static func sanitizeFileName(_ name: String) -> String {
-    let invalid = CharacterSet(charactersIn: "\\/:*?\"<>|")
-    let cleaned = name.components(separatedBy: invalid).joined(separator: "_")
-      .trimmingCharacters(in: .whitespacesAndNewlines)
-    return cleaned.isEmpty ? "download_\(nowMs()).bin" : cleaned
-  }
-
-  /// 从 URL 推断安全文件名。
-  ///
-  /// Infers a sanitized filename from [urlString].
-  ///
-  /// - Parameter urlString: 源 URL 字符串 / Source URL string.
-  /// - Returns: 推断文件名 / Inferred filename.
-  private static func inferFileName(from urlString: String) -> String {
-    if let url = URL(string: urlString) {
-      let last = url.lastPathComponent
-      if !last.isEmpty && last != "/" {
-        return sanitizeFileName(last)
-      }
-    }
-    return "download_\(nowMs()).bin"
-  }
-
-  /// 按冲突策略解析目标文件路径（`uniqueName` 避开 `.part` 与 `.part.meta`）。
-  ///
-  /// Resolves the destination URL according to [conflictResolution], avoiding existing
-  /// `.part` and `.part.meta` files when generating unique names.
-  ///
-  /// - Parameters:
-  ///   - dir: 目标目录 / Target directory.
-  ///   - fileName: 期望文件名 / Desired filename.
-  ///   - conflictResolution: 冲突策略 / Conflict resolution mode.
-  /// - Returns: 解析后的目标文件 URL / Resolved destination URL.
-  private static func resolveDestinationURL(
-    dir: URL,
-    fileName: String,
-    conflictResolution: String
-  ) -> URL {
-    let initial = dir.appendingPathComponent(fileName)
-    if conflictResolution != "uniqueName"
-      || !FileManager.default.fileExists(atPath: initial.path)
-    {
-      return initial
-    }
-    let ext = initial.pathExtension
-    let base = initial.deletingPathExtension().lastPathComponent
-    var counter = 1
-    while true {
-      let candidateName = ext.isEmpty ? "\(base) (\(counter))" : "\(base) (\(counter)).\(ext)"
-      let candidate = dir.appendingPathComponent(candidateName)
-      if !FileManager.default.fileExists(atPath: candidate.path)
-        && !FileManager.default.fileExists(atPath: candidate.path + ".part")
-        && !FileManager.default.fileExists(atPath: candidate.path + ".part.meta")
-      {
-        return candidate
-      }
-      counter += 1
-    }
-  }
-
   /// 流式计算文件 MD5 或 SHA-256 十六进制哈希。
   ///
   /// Computes a streaming MD5 or SHA-256 hexadecimal checksum for [fileURL].
@@ -2950,893 +2920,3 @@ public final class XueHuaNaviteBackgroundDownloaderPlugin: NSObject,
   }
 }
 
-// MARK: - Positional File Writer & Throttle
-
-/// 基于 POSIX `pwrite` 与 `pthread_rwlock_t` 的线程安全随机偏移文件写入器。
-///
-/// Thread-safe positional file writer using POSIX `pwrite` protected by `pthread_rwlock_t`
-/// (concurrent writes hold the read lock; `close()` holds the write lock to prevent `EBADF` races).
-private final class PositionalFileWriter {
-  private var fd: Int32 = -1
-  private var isClosed: Bool = false
-  private var rwlock = pthread_rwlock_t()
-
-  /// 以读写模式打开或创建目标文件。
-  ///
-  /// Opens or creates the file at [path] for positional read/write access.
-  ///
-  /// - Parameter path: 文件绝对路径 / Absolute file path.
-  init?(path: String) {
-    let opened = Darwin.open(path, O_RDWR | O_CREAT, S_IRUSR | S_IWUSR | S_IRGRP | S_IROTH)
-    if opened < 0 {
-      return nil
-    }
-    self.fd = opened
-    pthread_rwlock_init(&rwlock, nil)
-  }
-
-  deinit {
-    close()
-    pthread_rwlock_destroy(&rwlock)
-  }
-
-  /// 预分配文件大小至 [totalBytes]。
-  ///
-  /// Preallocates the underlying file to [totalBytes] via `ftruncate`.
-  ///
-  /// - Parameter totalBytes: 目标字节长度 / Target file length in bytes.
-  /// - Returns: 成功返回 `true` / `true` on success.
-  func preallocate(totalBytes: Int64) -> Bool {
-    pthread_rwlock_wrlock(&rwlock)
-    defer { pthread_rwlock_unlock(&rwlock) }
-    guard !isClosed && fd >= 0 else { return false }
-    return Darwin.ftruncate(fd, off_t(totalBytes)) == 0
-  }
-
-  /// 将 [data] 并发写入到文件的绝对偏移 [offset] 处。
-  ///
-  /// Writes [data] at absolute [offset] using `pwrite` under a shared read lock.
-  ///
-  /// - Parameters:
-  ///   - data: 待写入字节数据 / Bytes to write.
-  ///   - offset: 文件绝对起始偏移 / Absolute byte offset.
-  /// - Returns: 全部写入成功返回 `true` / `true` if all bytes were written.
-  func write(data: Data, at offset: Int64) -> Bool {
-    pthread_rwlock_rdlock(&rwlock)
-    defer { pthread_rwlock_unlock(&rwlock) }
-    guard !isClosed && fd >= 0 else { return false }
-    if data.isEmpty { return true }
-    return data.withUnsafeBytes { rawBuf -> Bool in
-      guard let basePtr = rawBuf.baseAddress else { return false }
-      var writtenTotal = 0
-      let totalCount = data.count
-      while writtenTotal < totalCount {
-        let res = Darwin.pwrite(
-          fd,
-          basePtr.advanced(by: writtenTotal),
-          totalCount - writtenTotal,
-          off_t(offset + Int64(writtenTotal))
-        )
-        if res < 0 {
-          if errno == EINTR { continue }
-          return false
-        }
-        writtenTotal += res
-      }
-      return true
-    }
-  }
-
-  /// 等待在途写入全部完成后刷新并安全关闭文件描述符。
-  ///
-  /// Waits for in-flight writes under the write lock, flushes, and closes the file descriptor.
-  func close() {
-    pthread_rwlock_wrlock(&rwlock)
-    defer { pthread_rwlock_unlock(&rwlock) }
-    if !isClosed && fd >= 0 {
-      _ = Darwin.fsync(fd)
-      _ = Darwin.close(fd)
-      fd = -1
-      isClosed = true
-    }
-  }
-}
-
-/// 非阻塞令牌桶带宽限速器，返回建议挂起时长以配合 `URLSessionDataTask.suspend()` 使用。
-///
-/// Non-blocking token-bucket bandwidth throttle returning a suspend duration for `URLSessionDataTask`.
-private final class TokenBucketThrottle {
-  private var bytesPerSecond: Int64
-  private var availableTokens: Double
-  private var lastRefillTime: TimeInterval
-
-  /// 创建令牌桶限速器。
-  ///
-  /// Creates a token bucket throttle with [bytesPerSecond] (`0` disables throttling).
-  ///
-  /// - Parameter bytesPerSecond: 速率上限（字节/秒） / Rate limit in bytes per second.
-  init(bytesPerSecond: Int64) {
-    self.bytesPerSecond = max(0, bytesPerSecond)
-    self.availableTokens = Double(self.bytesPerSecond)
-    self.lastRefillTime = ProcessInfo.processInfo.systemUptime
-  }
-
-  /// 更新限速阈值（字节/秒）。
-  ///
-  /// Updates the bandwidth limit in bytes per second.
-  ///
-  /// - Parameter newRate: 新速率上限 / New rate limit (`0` for unlimited).
-  func updateRate(_ newRate: Int64) {
-    bytesPerSecond = max(0, newRate)
-    availableTokens = Double(bytesPerSecond)
-    lastRefillTime = ProcessInfo.processInfo.systemUptime
-  }
-
-  /// 消费指定字节数并返回需要暂停的秒数（`0.0` 表示无需限速）。
-  ///
-  /// Consumes [bytes] tokens and returns the delay in seconds required before resuming reads.
-  ///
-  /// - Parameter bytes: 本次接收字节数 / Number of bytes received.
-  /// - Returns: 需挂起等待的秒数 / Delay in seconds (`0.0` if within budget).
-  func consume(bytes: Int64) -> TimeInterval {
-    guard bytesPerSecond > 0 && bytes > 0 else { return 0.0 }
-    let now = ProcessInfo.processInfo.systemUptime
-    let elapsed = max(0.0, now - lastRefillTime)
-    lastRefillTime = now
-    availableTokens = min(Double(bytesPerSecond), availableTokens + elapsed * Double(bytesPerSecond))
-    availableTokens -= Double(bytes)
-    if availableTokens < 0.0 {
-      return (-availableTokens) / Double(bytesPerSecond)
-    }
-    return 0.0
-  }
-}
-
-// MARK: - Internal Records
-
-/// 单流活跃传输状态。
-///
-/// Active state for a single-stream `URLSessionDataTask`.
-private final class ActiveTransfer {
-  let taskId: String
-  let dataTask: URLSessionDataTask
-  let requestedOffset: Int64
-  let taskThrottle: TokenBucketThrottle?
-  var fileHandle: FileHandle?
-  var currentBytes: Int64 = 0
-  var lastEmitBytes: Int64 = 0
-  var lastEmitMs: Int64 = 0
-  var smoothedSpeed: Double = 0.0
-  var httpStatusCode: Int = 0
-  var stoppedIntentionally: Bool = false
-  var writeError: String?
-  var insufficientStorage: Bool = false
-
-  /// 创建单流传输状态对象。
-  ///
-  /// Creates an [ActiveTransfer] tracker.
-  ///
-  /// - Parameters:
-  ///   - taskId: 任务 ID / Task identifier.
-  ///   - dataTask: 底层数据任务 / Underlying `URLSessionDataTask`.
-  ///   - requestedOffset: 断点续传起始偏移 / Requested resume offset.
-  ///   - taskThrottle: 可选单任务限速器 / Optional per-task throttle.
-  init(
-    taskId: String,
-    dataTask: URLSessionDataTask,
-    requestedOffset: Int64,
-    taskThrottle: TokenBucketThrottle?
-  ) {
-    self.taskId = taskId
-    self.dataTask = dataTask
-    self.requestedOffset = requestedOffset
-    self.taskThrottle = taskThrottle
-  }
-}
-
-/// 分片探测阶段活跃传输状态。
-///
-/// Active state for a multipart probe request (`HEAD` or `GET Range: bytes=0-0`).
-private final class ActiveProbeTransfer {
-  let taskId: String
-  let requestURL: URL
-  let dataTask: URLSessionDataTask
-  let mp: MultipartConfigRecord
-  let isHeadProbe: Bool
-  let allowResetOnChange: Bool
-  var httpStatusCode: Int = 0
-  var resolvedTotalBytes: Int64 = -1
-  var eTag: String?
-  var lastModified: String?
-  var mimeType: String?
-  var headSupportedRange: Bool = false
-  var rangeGetSupported: Bool = false
-  var rangeGetFailedUnsupported: Bool = false
-  var stoppedIntentionally: Bool = false
-
-  /// 创建探测传输对象。
-  ///
-  /// Creates an [ActiveProbeTransfer].
-  init(
-    taskId: String,
-    requestURL: URL,
-    dataTask: URLSessionDataTask,
-    mp: MultipartConfigRecord,
-    isHeadProbe: Bool,
-    allowResetOnChange: Bool
-  ) {
-    self.taskId = taskId
-    self.requestURL = requestURL
-    self.dataTask = dataTask
-    self.mp = mp
-    self.isHeadProbe = isHeadProbe
-    self.allowResetOnChange = allowResetOnChange
-  }
-}
-
-/// 单个活跃分片传输状态。
-///
-/// Active state for an individual chunk `URLSessionDataTask`.
-private final class ActiveChunkTransfer {
-  let taskId: String
-  let context: MultipartSessionContext
-  let chunk: ChunkRecord
-  let dataTask: URLSessionDataTask
-  let requestedStart: Int64
-  var httpStatusCode: Int = 0
-  var remoteChanged: Bool = false
-  var rangeNotSupported: Bool = false
-  var stoppedIntentionally: Bool = false
-  var writeError: String?
-
-  /// 创建单分片传输对象。
-  ///
-  /// Creates an [ActiveChunkTransfer].
-  ///
-  /// - Parameters:
-  ///   - taskId: 所属任务 ID / Parent task identifier.
-  ///   - context: 所属分片协调上下文 / Owning [MultipartSessionContext].
-  ///   - chunk: 目标分片状态记录 / Target [ChunkRecord].
-  ///   - dataTask: 底层会话数据任务 / Underlying `URLSessionDataTask`.
-  ///   - requestedStart: 本次 Range 请求的期望起始偏移 / Expected start byte offset requested.
-  init(
-    taskId: String,
-    context: MultipartSessionContext,
-    chunk: ChunkRecord,
-    dataTask: URLSessionDataTask,
-    requestedStart: Int64
-  ) {
-    self.taskId = taskId
-    self.context = context
-    self.chunk = chunk
-    self.dataTask = dataTask
-    self.requestedStart = requestedStart
-  }
-}
-
-/// 单任务多线程分片下载协调上下文。
-///
-/// Coordinator context managing all concurrent chunks for a single multipart task.
-private final class MultipartSessionContext {
-  let taskId: String
-  let savePath: String
-  let mp: MultipartConfigRecord
-  let state: SidecarMetadata
-  let writer: PositionalFileWriter
-  var pendingChunkIndices: [Int]
-  let allowResetOnChange: Bool
-  let taskThrottle: TokenBucketThrottle?
-  var activeChunkTasks: [Int: ActiveChunkTransfer] = [:]
-  var pendingPermitCount: Int = 0
-  var totalDownloaded: Int64
-  var lastEmitBytes: Int64
-  var lastEmitMs: Int64
-  var lastMetaFlushBytes: Int64
-  var lastMetaFlushMs: Int64
-  var smoothedSpeed: Double = 0.0
-  var aborted: Bool = false
-
-  /// 创建分片会话上下文。
-  ///
-  /// Creates a [MultipartSessionContext].
-  ///
-  /// - Parameters:
-  ///   - taskId: 任务 ID / Task identifier.
-  ///   - savePath: 目标保存路径 / Final save path.
-  ///   - mp: 生效的分片配置 / Effective [MultipartConfigRecord].
-  ///   - state: 分片元数据状态 / [SidecarMetadata] state.
-  ///   - writer: 线程安全定位写入器 / [PositionalFileWriter] instance.
-  ///   - pendingChunkIndices: 待派发分片索引队列 / Pending chunk indices.
-  ///   - allowResetOnChange: 远端变更时是否允许自动重置 / Whether auto-reset is allowed on remote change.
-  ///   - initialDownloaded: 已下载初始字节数 / Initial downloaded byte count.
-  ///   - taskThrottle: 可选单任务限速器 / Optional per-task throttle.
-  init(
-    taskId: String,
-    savePath: String,
-    mp: MultipartConfigRecord,
-    state: SidecarMetadata,
-    writer: PositionalFileWriter,
-    pendingChunkIndices: [Int],
-    allowResetOnChange: Bool,
-    initialDownloaded: Int64,
-    taskThrottle: TokenBucketThrottle?
-  ) {
-    self.taskId = taskId
-    self.savePath = savePath
-    self.mp = mp
-    self.state = state
-    self.writer = writer
-    self.pendingChunkIndices = pendingChunkIndices
-    self.allowResetOnChange = allowResetOnChange
-    self.totalDownloaded = initialDownloaded
-    self.lastEmitBytes = initialDownloaded
-    let now = Int64(Date().timeIntervalSince1970 * 1000.0)
-    self.lastEmitMs = now
-    self.lastMetaFlushBytes = initialDownloaded
-    self.lastMetaFlushMs = now
-    self.taskThrottle = taskThrottle
-  }
-}
-
-/// 原生分片下载配置记录（含边界钳位）。
-///
-/// Native multipart download configuration record with boundary clamping.
-private struct MultipartConfigRecord {
-  let enabled: Bool
-  let threadsPerTask: Int
-  let minFileSizeBytes: Int64
-  let minChunkSizeBytes: Int64
-  let maxChunkSizeBytes: Int64
-  let probeStrategy: String
-  let chunkMaxRetries: Int
-  let retryBaseDelayMs: Int64
-  let retryMaxDelayMs: Int64
-  let fallbackToSingleStream: Bool
-  let validateRangeConsistency: Bool
-  let preallocateFile: Bool
-
-  /// 创建默认分片配置（默认开启、3 线程）。
-  ///
-  /// Creates default multipart configuration (`enabled = true`, `threadsPerTask = 3`).
-  init() {
-    self.init(from: nil)
-  }
-
-  /// 从字典反序列化并钳位分片配置。
-  ///
-  /// Parses and clamps a [MultipartConfigRecord] from a dictionary.
-  ///
-  /// - Parameter map: 原始配置字典 / Raw configuration dictionary.
-  init(from map: [String: Any]?) {
-    let baseDelay = max(Int64(100), (map?["retryBaseDelayMs"] as? NSNumber)?.int64Value ?? 500)
-    let maxDelay = max(baseDelay, (map?["retryMaxDelayMs"] as? NSNumber)?.int64Value ?? 5000)
-    self.enabled = map?["enabled"] as? Bool ?? true
-    self.threadsPerTask = min(16, max(1, map?["threadsPerTask"] as? Int ?? 3))
-    self.minFileSizeBytes = max(
-      0, (map?["minFileSizeBytes"] as? NSNumber)?.int64Value ?? (2 * 1024 * 1024))
-    self.minChunkSizeBytes = max(
-      1, (map?["minChunkSizeBytes"] as? NSNumber)?.int64Value ?? (512 * 1024))
-    self.maxChunkSizeBytes = max(0, (map?["maxChunkSizeBytes"] as? NSNumber)?.int64Value ?? 0)
-    self.probeStrategy = map?["probeStrategy"] as? String ?? "rangeGet"
-    self.chunkMaxRetries = max(0, map?["chunkMaxRetries"] as? Int ?? 3)
-    self.retryBaseDelayMs = baseDelay
-    self.retryMaxDelayMs = maxDelay
-    self.fallbackToSingleStream = map?["fallbackToSingleStream"] as? Bool ?? true
-    self.validateRangeConsistency = map?["validateRangeConsistency"] as? Bool ?? true
-    self.preallocateFile = map?["preallocateFile"] as? Bool ?? true
-  }
-
-  /// 序列化为字典。
-  ///
-  /// Serializes this configuration to a dictionary.
-  func toMap() -> [String: Any] {
-    [
-      "enabled": enabled,
-      "threadsPerTask": threadsPerTask,
-      "minFileSizeBytes": minFileSizeBytes,
-      "minChunkSizeBytes": minChunkSizeBytes,
-      "maxChunkSizeBytes": maxChunkSizeBytes,
-      "probeStrategy": probeStrategy,
-      "chunkMaxRetries": chunkMaxRetries,
-      "retryBaseDelayMs": retryBaseDelayMs,
-      "retryMaxDelayMs": retryMaxDelayMs,
-      "fallbackToSingleStream": fallbackToSingleStream,
-      "validateRangeConsistency": validateRangeConsistency,
-      "preallocateFile": preallocateFile,
-    ]
-  }
-}
-
-/// 单个下载分片的状态记录。
-///
-/// Mutable state record for an individual download chunk.
-private final class ChunkRecord {
-  let index: Int
-  let startByte: Int64
-  let endByte: Int64
-  var downloadedBytes: Int64
-  var status: String
-  var retryCount: Int
-
-  /// 分片总字节数 / Total byte length of this chunk.
-  var totalBytes: Int64 { endByte >= startByte ? (endByte - startByte + 1) : 0 }
-
-  /// 分片是否已完成 / Whether this chunk is completed.
-  var isCompleted: Bool {
-    status == "completed" || (totalBytes > 0 && downloadedBytes >= totalBytes)
-  }
-
-  /// 创建分片记录。
-  ///
-  /// Creates a [ChunkRecord].
-  init(
-    index: Int,
-    startByte: Int64,
-    endByte: Int64,
-    downloadedBytes: Int64,
-    status: String,
-    retryCount: Int
-  ) {
-    self.index = index
-    self.startByte = startByte
-    self.endByte = endByte
-    self.downloadedBytes = downloadedBytes
-    self.status = status
-    self.retryCount = retryCount
-  }
-
-  /// 从字典反序列化分片记录。
-  ///
-  /// Deserializes a [ChunkRecord] from a dictionary.
-  convenience init(from map: [String: Any]) {
-    self.init(
-      index: map["index"] as? Int ?? 0,
-      startByte: (map["startByte"] as? NSNumber)?.int64Value ?? 0,
-      endByte: (map["endByte"] as? NSNumber)?.int64Value ?? -1,
-      downloadedBytes: max(0, (map["downloadedBytes"] as? NSNumber)?.int64Value ?? 0),
-      status: map["status"] as? String ?? "pending",
-      retryCount: max(0, map["retryCount"] as? Int ?? 0)
-    )
-  }
-
-  /// 复制当前分片记录快照。
-  ///
-  /// Returns a deep copy of this [ChunkRecord].
-  func copy() -> ChunkRecord {
-    ChunkRecord(
-      index: index,
-      startByte: startByte,
-      endByte: endByte,
-      downloadedBytes: downloadedBytes,
-      status: status,
-      retryCount: retryCount
-    )
-  }
-
-  /// 序列化为平台通道字典。
-  ///
-  /// Serializes this chunk to a dictionary.
-  func toMap() -> [String: Any] {
-    [
-      "index": index,
-      "startByte": startByte,
-      "endByte": endByte,
-      "downloadedBytes": downloadedBytes,
-      "status": status,
-      "retryCount": retryCount,
-    ]
-  }
-}
-
-/// `.part.meta` Sidecar 分片元数据持久化结构。
-///
-/// Sidecar `.part.meta` structure storing chunk ranges and checkpoints.
-private final class SidecarMetadata {
-  let version: Int
-  let url: String
-  let totalBytes: Int64
-  let eTag: String?
-  let lastModified: String?
-  let chunks: [ChunkRecord]
-
-  /// 创建 Sidecar 元数据实例。
-  ///
-  /// Creates a [SidecarMetadata] instance.
-  init(
-    version: Int,
-    url: String,
-    totalBytes: Int64,
-    eTag: String?,
-    lastModified: String?,
-    chunks: [ChunkRecord]
-  ) {
-    self.version = version
-    self.url = url
-    self.totalBytes = totalBytes
-    self.eTag = eTag
-    self.lastModified = lastModified
-    self.chunks = chunks
-  }
-
-  /// 从 JSON 字典反序列化 Sidecar 元数据。
-  ///
-  /// Deserializes [SidecarMetadata] from a JSON dictionary.
-  convenience init(from map: [String: Any]) {
-    let rawChunks = map["chunks"] as? [[String: Any]] ?? []
-    self.init(
-      version: map["version"] as? Int ?? 1,
-      url: map["url"] as? String ?? "",
-      totalBytes: (map["totalBytes"] as? NSNumber)?.int64Value ?? -1,
-      eTag: map["eTag"] as? String,
-      lastModified: map["lastModified"] as? String,
-      chunks: rawChunks.map { ChunkRecord(from: $0) }
-    )
-  }
-
-  /// 校验元数据是否与目标 URL 匹配且区间连续覆盖 `[0, totalBytes - 1]`。
-  ///
-  /// Validates URL match and contiguous chunk coverage of `[0, totalBytes - 1]`.
-  func isValid(for expectedUrl: String) -> Bool {
-    guard url == expectedUrl && totalBytes > 0 && !chunks.isEmpty else { return false }
-    var expectedStart: Int64 = 0
-    for c in chunks {
-      if c.startByte != expectedStart || c.endByte < c.startByte { return false }
-      if c.downloadedBytes < 0 || c.downloadedBytes > c.totalBytes { return false }
-      expectedStart = c.endByte + 1
-    }
-    return expectedStart == totalBytes
-  }
-
-  /// 序列化为 JSON 字典。
-  ///
-  /// Serializes this metadata to a JSON-compatible dictionary.
-  func toMap() -> [String: Any] {
-    var dict: [String: Any] = [
-      "version": version,
-      "url": url,
-      "totalBytes": totalBytes,
-      "chunkCount": chunks.count,
-      "chunks": chunks.map { $0.toMap() },
-    ]
-    if let eTag = eTag { dict["eTag"] = eTag }
-    if let lastModified = lastModified { dict["lastModified"] = lastModified }
-    return dict
-  }
-}
-
-/// 单任务系统通知配置记录。
-///
-/// Per-task system notification configuration record.
-private struct NotificationConfigRecord {
-  let enabled: Bool
-  let title: String?
-  let runningBody: String?
-  let completedBody: String?
-  let failedBody: String?
-  let showProgress: Bool
-
-  /// 从字典反序列化通知配置。
-  ///
-  /// Deserializes notification configuration from a dictionary.
-  init(from map: [String: Any]?) {
-    self.enabled = map?["enabled"] as? Bool ?? true
-    self.title = map?["title"] as? String
-    self.runningBody = map?["runningBody"] as? String
-    self.completedBody = map?["completedBody"] as? String
-    self.failedBody = map?["failedBody"] as? String
-    self.showProgress = map?["showProgress"] as? Bool ?? true
-  }
-
-  /// 序列化为平台通道字典。
-  ///
-  /// Serializes to a platform channel dictionary.
-  func toMap() -> [String: Any?] {
-    [
-      "enabled": enabled,
-      "title": title,
-      "runningBody": runningBody,
-      "completedBody": completedBody,
-      "failedBody": failedBody,
-      "showProgress": showProgress,
-    ]
-  }
-}
-
-/// 结构化下载错误记录。
-///
-/// Structured download error record.
-private struct ErrorRecord {
-  let code: String
-  let message: String
-  let httpStatusCode: Int?
-  let isRecoverable: Bool
-
-  /// 创建错误记录。
-  ///
-  /// Creates an [ErrorRecord].
-  init(code: String, message: String, httpStatusCode: Int?, isRecoverable: Bool) {
-    self.code = code
-    self.message = message
-    self.httpStatusCode = httpStatusCode
-    self.isRecoverable = isRecoverable
-  }
-
-  /// 从字典反序列化错误记录。
-  ///
-  /// Deserializes an [ErrorRecord] from a dictionary.
-  init?(from map: [String: Any]?) {
-    guard let map = map else { return nil }
-    self.code = map["code"] as? String ?? "unknown_error"
-    self.message = map["message"] as? String ?? "Unknown error"
-    self.httpStatusCode = map["httpStatusCode"] as? Int
-    self.isRecoverable = map["isRecoverable"] as? Bool ?? true
-  }
-
-  /// 序列化为平台通道字典。
-  ///
-  /// Serializes to a platform channel dictionary.
-  func toMap() -> [String: Any?] {
-    [
-      "code": code,
-      "message": message,
-      "httpStatusCode": httpStatusCode,
-      "isRecoverable": isRecoverable,
-    ]
-  }
-}
-
-/// 完整下载任务的内存与持久化记录。
-///
-/// Full in-memory and persisted record of a download task.
-private final class TaskRecord {
-  let taskId: String
-  let url: String
-  let saveDirectory: String
-  var fileName: String
-  var savePath: String
-  var status: String
-  let group: String
-  let priority: String
-  let conflictResolution: String
-  let method: String
-  let postBody: String?
-  var downloadedBytes: Int64
-  var totalBytes: Int64
-  var progress: Double
-  var bytesPerSecond: Double
-  var estimatedRemainingMs: Int64
-  var retryCount: Int
-  let maxRetries: Int
-  var supportsResume: Bool
-  let allowPause: Bool
-  let requiresUnmeteredNetwork: Bool
-  let expectedChecksum: String?
-  let checksumAlgorithm: String
-  var computedChecksum: String?
-  var mimeType: String?
-  var eTag: String?
-  var lastModified: String?
-  var error: ErrorRecord?
-  let createdAtMs: Int64
-  var updatedAtMs: Int64
-  var completedAtMs: Int64?
-  let headers: [String: String]
-  let metadata: [String: String]
-  let notificationConfig: NotificationConfigRecord
-  let multipartConfig: MultipartConfigRecord?
-  let maxBytesPerSecond: Int64?
-  let retryBaseDelayMs: Int64?
-  let expectedFileSize: Int64?
-  var isMultipart: Bool
-  var chunkCount: Int
-  var activeChunkCount: Int
-  var chunks: [ChunkRecord]
-
-  /// 创建完整任务记录。
-  ///
-  /// Creates a [TaskRecord].
-  init(
-    taskId: String,
-    url: String,
-    saveDirectory: String,
-    fileName: String,
-    savePath: String,
-    status: String,
-    group: String,
-    priority: String,
-    conflictResolution: String,
-    method: String,
-    postBody: String?,
-    downloadedBytes: Int64,
-    totalBytes: Int64,
-    progress: Double,
-    bytesPerSecond: Double,
-    estimatedRemainingMs: Int64,
-    retryCount: Int,
-    maxRetries: Int,
-    supportsResume: Bool,
-    allowPause: Bool,
-    requiresUnmeteredNetwork: Bool,
-    expectedChecksum: String?,
-    checksumAlgorithm: String,
-    computedChecksum: String?,
-    mimeType: String?,
-    eTag: String?,
-    lastModified: String?,
-    error: ErrorRecord?,
-    createdAtMs: Int64,
-    updatedAtMs: Int64,
-    completedAtMs: Int64?,
-    headers: [String: String],
-    metadata: [String: String],
-    notificationConfig: NotificationConfigRecord,
-    multipartConfig: MultipartConfigRecord? = nil,
-    maxBytesPerSecond: Int64? = nil,
-    retryBaseDelayMs: Int64? = nil,
-    expectedFileSize: Int64? = nil,
-    isMultipart: Bool = false,
-    chunkCount: Int = 1,
-    activeChunkCount: Int = 0,
-    chunks: [ChunkRecord] = []
-  ) {
-    self.taskId = taskId
-    self.url = url
-    self.saveDirectory = saveDirectory
-    self.fileName = fileName
-    self.savePath = savePath
-    self.status = status
-    self.group = group
-    self.priority = priority
-    self.conflictResolution = conflictResolution
-    self.method = method
-    self.postBody = postBody
-    self.downloadedBytes = downloadedBytes
-    self.totalBytes = totalBytes
-    self.progress = progress
-    self.bytesPerSecond = bytesPerSecond
-    self.estimatedRemainingMs = estimatedRemainingMs
-    self.retryCount = retryCount
-    self.maxRetries = maxRetries
-    self.supportsResume = supportsResume
-    self.allowPause = allowPause
-    self.requiresUnmeteredNetwork = requiresUnmeteredNetwork
-    self.expectedChecksum = expectedChecksum
-    self.checksumAlgorithm = checksumAlgorithm
-    self.computedChecksum = computedChecksum
-    self.mimeType = mimeType
-    self.eTag = eTag
-    self.lastModified = lastModified
-    self.error = error
-    self.createdAtMs = createdAtMs
-    self.updatedAtMs = updatedAtMs
-    self.completedAtMs = completedAtMs
-    self.headers = headers
-    self.metadata = metadata
-    self.notificationConfig = notificationConfig
-    self.multipartConfig = multipartConfig
-    self.maxBytesPerSecond = maxBytesPerSecond
-    self.retryBaseDelayMs = retryBaseDelayMs
-    self.expectedFileSize = expectedFileSize
-    self.isMultipart = isMultipart
-    self.chunkCount = chunkCount
-    self.activeChunkCount = activeChunkCount
-    self.chunks = chunks
-  }
-
-  /// 从持久化字典反序列化任务记录（完全兼容旧版数据）。
-  ///
-  /// Deserializes a [TaskRecord] from a persisted dictionary with backward compatibility.
-  convenience init(from map: [String: Any]) {
-    let rawHeaders = map["headers"] as? [String: Any] ?? [:]
-    var parsedHeaders: [String: String] = [:]
-    for (k, v) in rawHeaders { parsedHeaders[k] = "\(v)" }
-
-    let rawMeta = map["metadata"] as? [String: Any] ?? [:]
-    var parsedMeta: [String: String] = [:]
-    for (k, v) in rawMeta { parsedMeta[k] = "\(v)" }
-
-    let rawChunks = map["chunks"] as? [[String: Any]] ?? []
-    let parsedChunks = rawChunks.map { raw -> ChunkRecord in
-      let c = ChunkRecord(from: raw)
-      if c.status == "running" { c.status = "paused" }
-      return c
-    }
-
-    self.init(
-      taskId: map["taskId"] as? String ?? UUID().uuidString,
-      url: map["url"] as? String ?? "",
-      saveDirectory: map["saveDirectory"] as? String ?? "",
-      fileName: map["fileName"] as? String ?? "",
-      savePath: map["savePath"] as? String ?? "",
-      status: map["status"] as? String ?? "paused",
-      group: map["group"] as? String ?? "default",
-      priority: map["priority"] as? String ?? "normal",
-      conflictResolution: map["conflictResolution"] as? String ?? "overwrite",
-      method: map["method"] as? String ?? "GET",
-      postBody: map["postBody"] as? String,
-      downloadedBytes: (map["downloadedBytes"] as? NSNumber)?.int64Value ?? 0,
-      totalBytes: (map["totalBytes"] as? NSNumber)?.int64Value ?? -1,
-      progress: (map["progress"] as? NSNumber)?.doubleValue ?? 0.0,
-      bytesPerSecond: 0.0,
-      estimatedRemainingMs: -1,
-      retryCount: map["retryCount"] as? Int ?? 0,
-      maxRetries: map["maxRetries"] as? Int ?? 2,
-      supportsResume: map["supportsResume"] as? Bool ?? true,
-      allowPause: map["allowPause"] as? Bool ?? true,
-      requiresUnmeteredNetwork: map["requiresUnmeteredNetwork"] as? Bool ?? false,
-      expectedChecksum: map["expectedChecksum"] as? String,
-      checksumAlgorithm: map["checksumAlgorithm"] as? String ?? "sha256",
-      computedChecksum: map["computedChecksum"] as? String,
-      mimeType: map["mimeType"] as? String,
-      eTag: map["eTag"] as? String,
-      lastModified: map["lastModified"] as? String,
-      error: ErrorRecord(from: map["error"] as? [String: Any]),
-      createdAtMs: (map["createdAtMs"] as? NSNumber)?.int64Value ?? 0,
-      updatedAtMs: (map["updatedAtMs"] as? NSNumber)?.int64Value ?? 0,
-      completedAtMs: (map["completedAtMs"] as? NSNumber)?.int64Value,
-      headers: parsedHeaders,
-      metadata: parsedMeta,
-      notificationConfig: NotificationConfigRecord(from: map["notificationConfig"] as? [String: Any]),
-      multipartConfig: (map["multipartConfig"] as? [String: Any]).map {
-        MultipartConfigRecord(from: $0)
-      },
-      maxBytesPerSecond: (map["maxBytesPerSecond"] as? NSNumber)?.int64Value,
-      retryBaseDelayMs: (map["retryBaseDelayMs"] as? NSNumber)?.int64Value,
-      expectedFileSize: (map["expectedFileSize"] as? NSNumber)?.int64Value,
-      isMultipart: map["isMultipart"] as? Bool ?? false,
-      chunkCount: map["chunkCount"] as? Int ?? (parsedChunks.isEmpty ? 1 : parsedChunks.count),
-      activeChunkCount: 0,
-      chunks: parsedChunks
-    )
-  }
-
-  /// 序列化为平台通道及持久化字典。
-  ///
-  /// Serializes this task snapshot to a dictionary.
-  func toMap() -> [String: Any?] {
-    [
-      "taskId": taskId,
-      "url": url,
-      "saveDirectory": saveDirectory,
-      "fileName": fileName,
-      "savePath": savePath,
-      "status": status,
-      "group": group,
-      "priority": priority,
-      "conflictResolution": conflictResolution,
-      "method": method,
-      "postBody": postBody,
-      "downloadedBytes": downloadedBytes,
-      "totalBytes": totalBytes,
-      "progress": progress,
-      "bytesPerSecond": bytesPerSecond,
-      "estimatedRemainingMs": estimatedRemainingMs,
-      "retryCount": retryCount,
-      "maxRetries": maxRetries,
-      "supportsResume": supportsResume,
-      "allowPause": allowPause,
-      "requiresUnmeteredNetwork": requiresUnmeteredNetwork,
-      "expectedChecksum": expectedChecksum,
-      "checksumAlgorithm": checksumAlgorithm,
-      "computedChecksum": computedChecksum,
-      "mimeType": mimeType,
-      "eTag": eTag,
-      "lastModified": lastModified,
-      "error": error?.toMap(),
-      "createdAtMs": createdAtMs,
-      "updatedAtMs": updatedAtMs,
-      "completedAtMs": completedAtMs,
-      "headers": headers,
-      "metadata": metadata,
-      "notificationConfig": notificationConfig.toMap(),
-      "multipartConfig": multipartConfig?.toMap(),
-      "maxBytesPerSecond": maxBytesPerSecond,
-      "retryBaseDelayMs": retryBaseDelayMs,
-      "expectedFileSize": expectedFileSize,
-      "isMultipart": isMultipart,
-      "chunkCount": chunkCount,
-      "activeChunkCount": activeChunkCount,
-      "chunks": chunks.map { $0.toMap() },
-    ]
-  }
-}

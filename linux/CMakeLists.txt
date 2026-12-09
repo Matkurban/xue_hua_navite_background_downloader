@@ -9,6 +9,8 @@ find_package(PkgConfig REQUIRED)
 pkg_check_modules(CURL QUIET IMPORTED_TARGET libcurl)
 
 list(APPEND PLUGIN_SOURCES
+  "engine/linux_downloader_engine.cc"
+  "storage/download_file_helper.cc"
   "xue_hua_navite_background_downloader_plugin.cc"
 )
 
@@ -24,6 +26,8 @@ target_compile_definitions(${PLUGIN_NAME} PRIVATE FLUTTER_PLUGIN_IMPL)
 
 target_include_directories(${PLUGIN_NAME} INTERFACE
   "${CMAKE_CURRENT_SOURCE_DIR}/include")
+target_include_directories(${PLUGIN_NAME} PRIVATE
+  "${CMAKE_CURRENT_SOURCE_DIR}")
 target_link_libraries(${PLUGIN_NAME} PRIVATE flutter)
 target_link_libraries(${PLUGIN_NAME} PRIVATE PkgConfig::GTK)
 

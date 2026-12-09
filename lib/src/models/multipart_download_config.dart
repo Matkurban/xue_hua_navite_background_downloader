@@ -1,4 +1,4 @@
-import 'download_enums.dart';
+import 'enums/multipart_probe_strategy.dart';
 
 /// 分片多线程下载配置，用于控制五端原生分片并发下载行为。
 ///

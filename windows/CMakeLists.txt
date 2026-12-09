@@ -8,6 +8,20 @@ cmake_policy(VERSION 3.14...3.25)
 set(PLUGIN_NAME "xue_hua_navite_background_downloader_plugin")
 
 list(APPEND PLUGIN_SOURCES
+  "concurrency/bandwidth_limiter.h"
+  "concurrency/connection_permit_pool.h"
+  "concurrency/scoped_worker_finish.h"
+  "concurrency/worker_control.h"
+  "concurrency/worker_thread_entry.h"
+  "models/chunk_record.h"
+  "models/error_record.h"
+  "models/multipart_config_record.h"
+  "models/notification_config_record.h"
+  "models/sidecar_metadata.h"
+  "models/task_record.h"
+  "platform/pending_notification.h"
+  "storage/download_file_helper.cpp"
+  "storage/download_file_helper.h"
   "xue_hua_navite_background_downloader_plugin.cpp"
   "xue_hua_navite_background_downloader_plugin.h"
 )
