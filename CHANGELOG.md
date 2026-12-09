@@ -1,3 +1,7 @@
+## 1.2.1
+
+- handle async task queue execution and improve error resilience across platforms
+
 ## 1.2.0
 
 * Cross-platform bug fixes (Android, iOS, macOS, Windows, Linux):
