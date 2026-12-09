@@ -31,6 +31,8 @@ struct SingleCurlContext {
   bool write_failed = false;
   std::string etag;
   std::string last_modified;
+  std::string expected_etag;
+  std::string expected_last_modified;
   std::string content_type;
   std::string accept_ranges;
   int64_t content_length = -1;

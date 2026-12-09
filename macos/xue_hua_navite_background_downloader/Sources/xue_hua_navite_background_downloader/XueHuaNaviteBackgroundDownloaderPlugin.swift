@@ -2385,7 +2385,7 @@ public final class XueHuaNaviteBackgroundDownloaderPlugin: NSObject,
       Self.writeSidecarMetadata(savePath: ctx.savePath, metadata: ctx.state)
       let shift = min(max(0, ct.chunk.retryCount - 1), 6)
       let factor = Int64(1) << shift
-      let baseMs = max(Int64(1), ctx.mp.retryBaseDelayMs)
+      let baseMs = max(Int64(100), ctx.mp.retryBaseDelayMs)
       let maxMs = max(baseMs, ctx.mp.retryMaxDelayMs)
       let delayMs = (baseMs > maxMs / factor) ? maxMs : min(maxMs, baseMs * factor)
       let delaySec = Double(delayMs) / 1000.0
@@ -2605,7 +2605,7 @@ public final class XueHuaNaviteBackgroundDownloaderPlugin: NSObject,
       record.updatedAtMs = Self.nowMs()
       emitTaskUpdate(record)
       updateBackgroundKeepAliveLocked()
-      let baseMs = max(Int64(1), record.retryBaseDelayMs ?? (record.multipartConfig ?? multipartConfig).retryBaseDelayMs)
+      let baseMs = max(Int64(100), record.retryBaseDelayMs ?? (record.multipartConfig ?? multipartConfig).retryBaseDelayMs)
       let maxMs = max(baseMs, (record.multipartConfig ?? multipartConfig).retryMaxDelayMs)
       let shift = min(max(0, record.retryCount - 1), 6)
       let factor = Int64(1) << shift

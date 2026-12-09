@@ -11,6 +11,8 @@
 
 #include <algorithm>
 #include <chrono>
+#include <utility>
+#include <vector>
 
 #include "storage/download_file_helper.h"
 
@@ -39,6 +41,36 @@ std::string WideToUtf8Local(const std::wstring& wstr) {
   WideCharToMultiByte(CP_UTF8, 0, wstr.data(), static_cast<int>(wstr.size()),
                       &result[0], size_needed, nullptr, nullptr);
   return result;
+}
+
+bool HasCrLf(const std::string& s) {
+  return s.find('\r') != std::string::npos || s.find('\n') != std::string::npos;
+}
+
+std::vector<std::pair<std::string, std::string>> MergeSanitizedHeaders(
+    const std::map<std::string, std::string>& base_headers,
+    const std::map<std::string, std::string>& extra_headers) {
+  std::map<std::string, std::pair<std::string, std::string>> merged;
+  auto ingest = [&](const std::map<std::string, std::string>& src) {
+    for (const auto& kv : src) {
+      if (kv.first.empty() || HasCrLf(kv.first) || HasCrLf(kv.second)) {
+        continue;
+      }
+      const std::string lower = DownloadFileHelper::ToLowerAscii(kv.first);
+      if (lower == "user-agent" || lower == "accept-encoding") {
+        continue;
+      }
+      merged[lower] = std::make_pair(kv.first, kv.second);
+    }
+  };
+  ingest(base_headers);
+  ingest(extra_headers);
+  std::vector<std::pair<std::string, std::string>> out;
+  out.reserve(merged.size());
+  for (const auto& entry : merged) {
+    out.push_back(entry.second);
+  }
+  return out;
 }
 
 }  // namespace
@@ -185,13 +217,9 @@ bool WinHttpAsyncRequest::OpenSendAndReceive(
                      sizeof(max_r));
   }
 
-  for (const auto& kv : base_headers) {
-    std::wstring line = Utf8ToWideLocal(kv.first + ": " + kv.second);
-    WinHttpAddRequestHeaders(
-        h_req, line.c_str(), static_cast<DWORD>(-1L),
-        WINHTTP_ADDREQ_FLAG_ADD | WINHTTP_ADDREQ_FLAG_REPLACE);
-  }
-  for (const auto& kv : extra_headers) {
+  const auto sanitized_headers =
+      MergeSanitizedHeaders(base_headers, extra_headers);
+  for (const auto& kv : sanitized_headers) {
     std::wstring line = Utf8ToWideLocal(kv.first + ": " + kv.second);
     WinHttpAddRequestHeaders(
         h_req, line.c_str(), static_cast<DWORD>(-1L),
@@ -205,6 +233,9 @@ bool WinHttpAsyncRequest::OpenSendAndReceive(
   ::ResetEvent(static_cast<HANDLE>(op_event_));
   op_failed_.store(false);
   callback_installed_.store(false);
+
+  DWORD_PTR ctx = reinterpret_cast<DWORD_PTR>(this);
+  WinHttpSetOption(h_req, WINHTTP_OPTION_CONTEXT_VALUE, &ctx, sizeof(ctx));
 
   WINHTTP_STATUS_CALLBACK prev_cb = WinHttpSetStatusCallback(
       h_req,

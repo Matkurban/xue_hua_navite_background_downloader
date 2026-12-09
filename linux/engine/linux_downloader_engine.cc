@@ -135,7 +135,11 @@ std::string ComputeFileChecksumGlib(const fs::path& path,
 
 std::string DefaultDownloadDir() {
   const char* dl = g_get_user_special_dir(G_USER_DIRECTORY_DOWNLOAD);
-  fs::path base = dl ? fs::path(dl) : fs::temp_directory_path();
+  std::error_code tmp_ec;
+  fs::path base = dl ? fs::path(dl) : fs::temp_directory_path(tmp_ec);
+  if (tmp_ec || base.empty()) {
+    base = fs::path("/tmp");
+  }
   fs::path dir = base / "XueHuaDownloads";
   std::error_code ec;
   fs::create_directories(dir, ec);
@@ -199,6 +203,33 @@ std::string AsciiLower(std::string value) {
     ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
   }
   return value;
+}
+
+bool HasCrLf(const std::string& s) {
+  return s.find('\r') != std::string::npos ||
+         s.find('\n') != std::string::npos;
+}
+
+std::map<std::string, std::string> MergeSanitizedHeaders(
+    const std::map<std::string, std::string>& base,
+    const std::map<std::string, std::string>& extra) {
+  std::map<std::string, std::string> merged;
+  auto upsert = [&](const std::string& key, const std::string& val) {
+    if (key.empty() || HasCrLf(key) || HasCrLf(val)) return;
+    const std::string lower = AsciiLower(key);
+    if (lower == "user-agent" || lower == "accept-encoding") return;
+    for (auto it = merged.begin(); it != merged.end();) {
+      if (AsciiLower(it->first) == lower) {
+        it = merged.erase(it);
+      } else {
+        ++it;
+      }
+    }
+    merged[key] = val;
+  };
+  for (const auto& kv : base) upsert(kv.first, kv.second);
+  for (const auto& kv : extra) upsert(kv.first, kv.second);
+  return merged;
 }
 
 std::string Trim(std::string s) {
@@ -1231,16 +1262,8 @@ class LinuxDownloaderEngine {
     auto build_header_list =
         [&](const std::map<std::string, std::string>& extra) {
           curl_slist* list = nullptr;
-          for (const auto& kv : snap.headers) {
-            if (AsciiLower(kv.first) == "user-agent" ||
-                AsciiLower(kv.first) == "accept-encoding") {
-              continue;
-            }
-            std::string line = kv.first + ": " + kv.second;
-            list = curl_slist_append(list, line.c_str());
-          }
-          for (const auto& kv : extra) {
-            if (AsciiLower(kv.first) == "accept-encoding") continue;
+          const auto merged = MergeSanitizedHeaders(snap.headers, extra);
+          for (const auto& kv : merged) {
             std::string line = kv.first + ": " + kv.second;
             list = curl_slist_append(list, line.c_str());
           }
@@ -1255,7 +1278,9 @@ class LinuxDownloaderEngine {
       curl_easy_setopt(curl, CURLOPT_MAXREDIRS,
                        static_cast<long>(max_redirects));
       curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
-      curl_easy_setopt(curl, CURLOPT_USERAGENT, user_agent.c_str());
+      if (!user_agent.empty() && !HasCrLf(user_agent)) {
+        curl_easy_setopt(curl, CURLOPT_USERAGENT, user_agent.c_str());
+      }
       curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT_MS,
                        static_cast<long>(connect_ms));
       curl_easy_setopt(curl, CURLOPT_LOW_SPEED_LIMIT, 1L);
@@ -1312,150 +1337,180 @@ class LinuxDownloaderEngine {
           sctx.interval_ms = interval_ms;
           sctx.last_emit_ms = NowMs();
           sctx.last_bytes = offset;
+          sctx.expected_etag = snap.etag;
+          sctx.expected_last_modified = snap.last_modified;
           sctx.stop_flag = stop_flag;
           sctx.task_limiter = task_limiter.get();
 
           auto header_cb = +[](char* buffer, size_t size, size_t nitems,
                                void* userdata) -> size_t {
             auto* c = static_cast<SingleCurlContext*>(userdata);
-            size_t total = size * nitems;
-            std::string line(buffer, total);
-            if (line.rfind("HTTP/", 0) == 0) {
-              std::istringstream iss(line);
-              std::string proto;
-              int st = 0;
-              iss >> proto >> st;
-              c->status_code = st;
-              c->header_ok = true;
-              c->saw_valid_content_range = false;
-              c->content_length = -1;
-              c->expected_total = -1;
-              c->etag.clear();
-              c->last_modified.clear();
-              c->content_type.clear();
-              c->accept_ranges.clear();
-            } else {
-              auto colon = line.find(':');
-              if (colon != std::string::npos) {
-                std::string key = AsciiLower(Trim(line.substr(0, colon)));
-                std::string val = Trim(line.substr(colon + 1));
-                if (key == "etag") {
-                  c->etag = val;
-                } else if (key == "last-modified") {
-                  c->last_modified = val;
-                } else if (key == "content-type") {
-                  c->content_type = val;
-                } else if (key == "accept-ranges") {
-                  c->accept_ranges = AsciiLower(val);
-                } else if (key == "content-length") {
-                  int64_t cl = -1;
-                  if (DownloadFileHelper::TryParseInt64(val, &cl) && cl >= 0) {
-                    c->content_length = cl;
-                    if (c->status_code == 200) {
-                      c->expected_total = cl;
+            try {
+              size_t total = size * nitems;
+              std::string line(buffer, total);
+              if (line.rfind("HTTP/", 0) == 0) {
+                std::istringstream iss(line);
+                std::string proto;
+                int st = 0;
+                iss >> proto >> st;
+                c->status_code = st;
+                c->header_ok = true;
+                c->saw_valid_content_range = false;
+                c->content_length = -1;
+                c->expected_total = -1;
+                c->etag.clear();
+                c->last_modified.clear();
+                c->content_type.clear();
+                c->accept_ranges.clear();
+              } else {
+                auto colon = line.find(':');
+                if (colon != std::string::npos) {
+                  std::string key = AsciiLower(Trim(line.substr(0, colon)));
+                  std::string val = Trim(line.substr(colon + 1));
+                  if (key == "etag") {
+                    c->etag = val;
+                    if (c->range_requested && c->status_code == 206 &&
+                        !c->expected_etag.empty() && !val.empty() &&
+                        val != c->expected_etag) {
+                      c->header_ok = false;
                     }
-                  }
-                } else if (key == "content-range" && c->status_code == 206) {
-                  int64_t cr_start = -1;
-                  int64_t cr_end = -1;
-                  int64_t cr_total = -1;
-                  if (ParseContentRange(val, &cr_start, &cr_end, &cr_total) &&
-                      cr_start == c->initial_offset) {
-                    c->saw_valid_content_range = true;
-                    if (cr_total > 0) {
-                      c->expected_total = cr_total;
+                  } else if (key == "last-modified") {
+                    c->last_modified = val;
+                    if (c->range_requested && c->status_code == 206 &&
+                        c->expected_etag.empty() &&
+                        !c->expected_last_modified.empty() && !val.empty() &&
+                        val != c->expected_last_modified) {
+                      c->header_ok = false;
                     }
-                  } else {
-                    c->header_ok = false;
+                  } else if (key == "content-type") {
+                    c->content_type = val;
+                  } else if (key == "accept-ranges") {
+                    c->accept_ranges = AsciiLower(val);
+                  } else if (key == "content-length") {
+                    int64_t cl = -1;
+                    if (DownloadFileHelper::TryParseInt64(val, &cl) &&
+                        cl >= 0) {
+                      c->content_length = cl;
+                      if (c->status_code == 200) {
+                        c->expected_total = cl;
+                      }
+                    }
+                  } else if (key == "content-range" && c->status_code == 206) {
+                    int64_t cr_start = -1;
+                    int64_t cr_end = -1;
+                    int64_t cr_total = -1;
+                    if (ParseContentRange(val, &cr_start, &cr_end, &cr_total) &&
+                        cr_start == c->initial_offset) {
+                      c->saw_valid_content_range = true;
+                      if (cr_total > 0) {
+                        c->expected_total = cr_total;
+                      }
+                    } else {
+                      c->header_ok = false;
+                    }
                   }
                 }
               }
+              return total;
+            } catch (...) {
+              c->header_ok = false;
+              return 0;
             }
-            return total;
           };
 
           auto write_cb = +[](char* ptr, size_t size, size_t nmemb,
                               void* userdata) -> size_t {
             auto* c = static_cast<SingleCurlContext*>(userdata);
-            if (c->stop_flag->load() || c->engine->shutting_down_.load()) {
-              return 0;
-            }
-            if (c->status_code < 200 || c->status_code >= 300) {
-              return size * nmemb;
-            }
-            if (!c->stream_opened) {
-              if (c->range_requested && c->status_code == 206) {
-                if (!c->header_ok || !c->saw_valid_content_range) {
-                  c->header_ok = false;
+            try {
+              if (c->stop_flag->load() || c->engine->shutting_down_.load()) {
+                return 0;
+              }
+              if (c->status_code < 200 || c->status_code >= 300) {
+                return size * nmemb;
+              }
+              if (!c->stream_opened) {
+                if (c->range_requested && c->status_code == 206) {
+                  if (!c->header_ok || !c->saw_valid_content_range) {
+                    c->header_ok = false;
+                    return 0;
+                  }
+                  c->ofs->open(c->part_path, std::ios::binary | std::ios::app);
+                } else {
+                  if (c->range_requested) {
+                    c->server_restarted = true;
+                    c->offset = 0;
+                    c->last_bytes = 0;
+                  }
+                  c->ofs->open(c->part_path,
+                               std::ios::binary | std::ios::trunc);
+                }
+                if (!c->ofs->is_open()) {
+                  c->write_failed = true;
                   return 0;
                 }
-                c->ofs->open(c->part_path, std::ios::binary | std::ios::app);
-              } else {
-                if (c->range_requested) {
-                  c->server_restarted = true;
-                  c->offset = 0;
-                  c->last_bytes = 0;
-                }
-                c->ofs->open(c->part_path, std::ios::binary | std::ios::trunc);
+                c->stream_opened = true;
               }
-              if (!c->ofs->is_open()) {
+              size_t total = size * nmemb;
+              c->ofs->write(ptr, static_cast<std::streamsize>(total));
+              if (!c->ofs->good()) {
                 c->write_failed = true;
                 return 0;
               }
-              c->stream_opened = true;
-            }
-            size_t total = size * nmemb;
-            c->ofs->write(ptr, static_cast<std::streamsize>(total));
-            if (!c->ofs->good()) {
+              c->engine->global_bandwidth_limiter_.Consume(
+                  static_cast<int64_t>(total), *c->stop_flag,
+                  c->engine->shutting_down_);
+              if (c->task_limiter) {
+                c->task_limiter->Consume(static_cast<int64_t>(total),
+                                         *c->stop_flag,
+                                         c->engine->shutting_down_);
+              }
+              return total;
+            } catch (...) {
               c->write_failed = true;
               return 0;
             }
-            c->engine->global_bandwidth_limiter_.Consume(
-                static_cast<int64_t>(total), *c->stop_flag,
-                c->engine->shutting_down_);
-            if (c->task_limiter) {
-              c->task_limiter->Consume(static_cast<int64_t>(total),
-                                       *c->stop_flag,
-                                       c->engine->shutting_down_);
-            }
-            return total;
           };
 
           auto xfer_cb = +[](void* clientp, curl_off_t dltotal, curl_off_t dlnow,
                              curl_off_t, curl_off_t) -> int {
-            auto* c = static_cast<SingleCurlContext*>(clientp);
-            if (c->stop_flag->load() || c->engine->shutting_down_.load()) {
+            try {
+              auto* c = static_cast<SingleCurlContext*>(clientp);
+              if (c->stop_flag->load() || c->engine->shutting_down_.load()) {
+                return 1;
+              }
+              int64_t now = NowMs();
+              int64_t elapsed = now - c->last_emit_ms;
+              if (elapsed >= c->interval_ms) {
+                int64_t cur = c->offset + static_cast<int64_t>(dlnow);
+                int64_t tot =
+                    c->expected_total > 0
+                        ? c->expected_total
+                        : (dltotal > 0
+                               ? (c->offset + static_cast<int64_t>(dltotal))
+                               : -1);
+                int64_t delta = std::max<int64_t>(0, cur - c->last_bytes);
+                double inst =
+                    elapsed > 0
+                        ? (static_cast<double>(delta) * 1000.0 / elapsed)
+                        : 0.0;
+                c->smoothed_speed =
+                    c->smoothed_speed <= 0.0
+                        ? inst
+                        : (c->smoothed_speed * 0.65 + inst * 0.35);
+                int64_t rem =
+                    (tot > cur && c->smoothed_speed > 1.0)
+                        ? static_cast<int64_t>((tot - cur) * 1000.0 /
+                                               c->smoothed_speed)
+                        : -1;
+                c->engine->UpdateProgressFromWorker(
+                    c->task_id, cur, tot, c->smoothed_speed, rem, false, 1, 1);
+                c->last_emit_ms = now;
+                c->last_bytes = cur;
+              }
+              return 0;
+            } catch (...) {
               return 1;
             }
-            int64_t now = NowMs();
-            int64_t elapsed = now - c->last_emit_ms;
-            if (elapsed >= c->interval_ms) {
-              int64_t cur = c->offset + static_cast<int64_t>(dlnow);
-              int64_t tot =
-                  c->expected_total > 0
-                      ? c->expected_total
-                      : (dltotal > 0
-                             ? (c->offset + static_cast<int64_t>(dltotal))
-                             : -1);
-              int64_t delta = std::max<int64_t>(0, cur - c->last_bytes);
-              double inst = elapsed > 0
-                                ? (static_cast<double>(delta) * 1000.0 / elapsed)
-                                : 0.0;
-              c->smoothed_speed = c->smoothed_speed <= 0.0
-                                      ? inst
-                                      : (c->smoothed_speed * 0.65 + inst * 0.35);
-              int64_t rem =
-                  (tot > cur && c->smoothed_speed > 1.0)
-                      ? static_cast<int64_t>((tot - cur) * 1000.0 /
-                                             c->smoothed_speed)
-                      : -1;
-              c->engine->UpdateProgressFromWorker(c->task_id, cur, tot,
-                                                  c->smoothed_speed, rem, false,
-                                                  1, 1);
-              c->last_emit_ms = now;
-              c->last_bytes = cur;
-            }
-            return 0;
           };
 
           curl_easy_setopt(curl, CURLOPT_HEADERFUNCTION, header_cb);
@@ -1730,170 +1785,187 @@ class LinuxDownloaderEngine {
                 auto header_cb = +[](char* buffer, size_t size, size_t nitems,
                                      void* userdata) -> size_t {
                   auto* c = static_cast<ChunkCurlContext*>(userdata);
-                  size_t total = size * nitems;
-                  std::string line(buffer, total);
-                  if (line.rfind("HTTP/", 0) == 0) {
-                    std::istringstream iss(line);
-                    std::string proto;
-                    int st = 0;
-                    iss >> proto >> st;
-                    c->status_code = st;
-                    c->saw_valid_content_range = false;
-                    if (st == 200 ||
-                        (st == 416 && c->mp->validate_range_consistency)) {
-                      c->remote_changed->store(true);
-                      c->abort_mp->store(true);
-                      c->header_ok = false;
-                    } else if (st >= 300 && st < 400) {
-                      c->header_ok = true;
-                    } else if (st != 206) {
-                      c->header_ok = false;
+                  try {
+                    size_t total = size * nitems;
+                    std::string line(buffer, total);
+                    if (line.rfind("HTTP/", 0) == 0) {
+                      std::istringstream iss(line);
+                      std::string proto;
+                      int st = 0;
+                      iss >> proto >> st;
+                      c->status_code = st;
+                      c->saw_valid_content_range = false;
+                      if (st == 200 ||
+                          (st == 416 && c->mp->validate_range_consistency)) {
+                        c->remote_changed->store(true);
+                        c->abort_mp->store(true);
+                        c->header_ok = false;
+                      } else if (st >= 300 && st < 400) {
+                        c->header_ok = true;
+                      } else if (st != 206) {
+                        c->header_ok = false;
+                      } else {
+                        c->header_ok = true;
+                      }
                     } else {
-                      c->header_ok = true;
-                    }
-                  } else {
-                    auto colon = line.find(':');
-                    if (colon != std::string::npos) {
-                      std::string key = AsciiLower(Trim(line.substr(0, colon)));
-                      std::string val = Trim(line.substr(colon + 1));
-                      if (key == "content-range" && c->status_code == 206) {
-                        int64_t cr_start = -1;
-                        int64_t cr_end = -1;
-                        int64_t cr_total = -1;
-                        if (ParseContentRange(val, &cr_start, &cr_end,
-                                              &cr_total) &&
-                            cr_start == c->expected_range_start &&
-                            (cr_total <= 0 ||
-                             cr_total == c->state->total_bytes)) {
-                          c->saw_valid_content_range = true;
-                        } else {
-                          c->remote_changed->store(true);
-                          c->abort_mp->store(true);
-                          c->header_ok = false;
-                        }
-                      } else if (c->mp->validate_range_consistency) {
-                        if (key == "etag" && !c->state->etag.empty() &&
-                            !val.empty() && val != c->state->etag) {
-                          c->remote_changed->store(true);
-                          c->abort_mp->store(true);
-                          c->header_ok = false;
-                        } else if (key == "last-modified" &&
-                                   c->state->etag.empty() &&
-                                   !c->state->last_modified.empty() &&
-                                   !val.empty() &&
-                                   val != c->state->last_modified) {
-                          c->remote_changed->store(true);
-                          c->abort_mp->store(true);
-                          c->header_ok = false;
+                      auto colon = line.find(':');
+                      if (colon != std::string::npos) {
+                        std::string key =
+                            AsciiLower(Trim(line.substr(0, colon)));
+                        std::string val = Trim(line.substr(colon + 1));
+                        if (key == "content-range" && c->status_code == 206) {
+                          int64_t cr_start = -1;
+                          int64_t cr_end = -1;
+                          int64_t cr_total = -1;
+                          if (ParseContentRange(val, &cr_start, &cr_end,
+                                                &cr_total) &&
+                              cr_start == c->expected_range_start &&
+                              (cr_total <= 0 ||
+                               cr_total == c->state->total_bytes)) {
+                            c->saw_valid_content_range = true;
+                          } else {
+                            c->remote_changed->store(true);
+                            c->abort_mp->store(true);
+                            c->header_ok = false;
+                          }
+                        } else if (c->mp->validate_range_consistency) {
+                          if (key == "etag" && !c->state->etag.empty() &&
+                              !val.empty() && val != c->state->etag) {
+                            c->remote_changed->store(true);
+                            c->abort_mp->store(true);
+                            c->header_ok = false;
+                          } else if (key == "last-modified" &&
+                                     c->state->etag.empty() &&
+                                     !c->state->last_modified.empty() &&
+                                     !val.empty() &&
+                                     val != c->state->last_modified) {
+                            c->remote_changed->store(true);
+                            c->abort_mp->store(true);
+                            c->header_ok = false;
+                          }
                         }
                       }
                     }
+                    return total;
+                  } catch (...) {
+                    c->header_ok = false;
+                    c->abort_mp->store(true);
+                    return 0;
                   }
-                  return total;
                 };
 
                 auto write_cb = +[](char* ptr, size_t size, size_t nmemb,
                                     void* userdata) -> size_t {
                   auto* c = static_cast<ChunkCurlContext*>(userdata);
-                  if (c->stop_ctrl->stopped.load() ||
-                      c->engine->shutting_down_.load() ||
-                      c->abort_mp->load() || !c->header_ok ||
-                      c->status_code != 206) {
-                    return 0;
-                  }
-                  if (!c->saw_valid_content_range) {
-                    c->remote_changed->store(true);
-                    c->abort_mp->store(true);
-                    c->header_ok = false;
-                    return 0;
-                  }
-                  size_t total = size * nmemb;
-                  int64_t rem = c->chunk_total - c->local_chunk_dl;
-                  if (rem <= 0) return total;
-                  size_t to_write = static_cast<size_t>(
-                      std::min<int64_t>(static_cast<int64_t>(total), rem));
-                  int64_t write_offset =
-                      c->chunk->start_byte + c->local_chunk_dl;
-                  if (!PwriteAll(c->fd, ptr, to_write, write_offset)) {
+                  try {
+                    if (c->stop_ctrl->stopped.load() ||
+                        c->engine->shutting_down_.load() ||
+                        c->abort_mp->load() || !c->header_ok ||
+                        c->status_code != 206) {
+                      return 0;
+                    }
+                    if (!c->saw_valid_content_range) {
+                      c->remote_changed->store(true);
+                      c->abort_mp->store(true);
+                      c->header_ok = false;
+                      return 0;
+                    }
+                    size_t total = size * nmemb;
+                    int64_t rem = c->chunk_total - c->local_chunk_dl;
+                    if (rem <= 0) return total;
+                    size_t to_write = static_cast<size_t>(
+                        std::min<int64_t>(static_cast<int64_t>(total), rem));
+                    int64_t write_offset =
+                        c->chunk->start_byte + c->local_chunk_dl;
+                    if (!PwriteAll(c->fd, ptr, to_write, write_offset)) {
+                      c->write_failed = true;
+                      return 0;
+                    }
+                    c->local_chunk_dl += static_cast<int64_t>(to_write);
+                    int64_t tot_now =
+                        c->total_dl->fetch_add(static_cast<int64_t>(to_write)) +
+                        static_cast<int64_t>(to_write);
+                    c->engine->global_bandwidth_limiter_.Consume(
+                        static_cast<int64_t>(to_write), c->stop_ctrl->stopped,
+                        c->engine->shutting_down_, c->abort_mp);
+                    if (c->task_limiter) {
+                      c->task_limiter->Consume(static_cast<int64_t>(to_write),
+                                               c->stop_ctrl->stopped,
+                                               c->engine->shutting_down_,
+                                               c->abort_mp);
+                    }
+
+                    int64_t now = NowMs();
+                    bool do_emit = false;
+                    bool do_meta = false;
+                    std::vector<ChunkRecord> snap_chunks;
+                    double speed = 0.0;
+                    {
+                      std::lock_guard<std::mutex> lk(*c->mp_mu);
+                      c->chunk->downloaded_bytes = c->local_chunk_dl;
+                      int64_t elapsed = now - *c->last_emit_ms;
+                      if (elapsed >= c->interval_ms) {
+                        int64_t delta = tot_now - *c->last_emit_bytes;
+                        double inst =
+                            elapsed > 0 ? (static_cast<double>(delta) * 1000.0 /
+                                           elapsed)
+                                        : 0.0;
+                        *c->smoothed_speed =
+                            *c->smoothed_speed <= 0.0
+                                ? inst
+                                : (*c->smoothed_speed * 0.65 + inst * 0.35);
+                        speed = *c->smoothed_speed;
+                        *c->last_emit_ms = now;
+                        *c->last_emit_bytes = tot_now;
+                        snap_chunks = c->state->chunks;
+                        do_emit = true;
+                      }
+                      if (!c->stop_ctrl->delete_partial_on_exit.load() &&
+                          (now - *c->last_meta_ms >= 1000 ||
+                           tot_now - *c->last_meta_bytes >= 512 * 1024)) {
+                        *c->last_meta_ms = now;
+                        *c->last_meta_bytes = tot_now;
+                        do_meta = true;
+                      }
+                    }
+                    if (do_meta &&
+                        !c->stop_ctrl->delete_partial_on_exit.load()) {
+                      std::lock_guard<std::mutex> lk(*c->mp_mu);
+                      if (!c->stop_ctrl->delete_partial_on_exit.load()) {
+                        WriteSidecarMetadata(c->save_path, *c->state);
+                      }
+                    }
+                    if (do_emit) {
+                      int64_t rem_ms =
+                          (c->state->total_bytes > tot_now && speed > 1.0)
+                              ? static_cast<int64_t>(
+                                    (c->state->total_bytes - tot_now) * 1000.0 /
+                                    speed)
+                              : -1;
+                      c->engine->UpdateProgressFromWorker(
+                          c->task_id, tot_now, c->state->total_bytes, speed,
+                          rem_ms, true, static_cast<int>(snap_chunks.size()),
+                          c->active_chunks->load(), &snap_chunks);
+                    }
+                    return total;
+                  } catch (...) {
                     c->write_failed = true;
                     return 0;
                   }
-                  c->local_chunk_dl += static_cast<int64_t>(to_write);
-                  int64_t tot_now =
-                      c->total_dl->fetch_add(static_cast<int64_t>(to_write)) +
-                      static_cast<int64_t>(to_write);
-                  c->engine->global_bandwidth_limiter_.Consume(
-                      static_cast<int64_t>(to_write), c->stop_ctrl->stopped,
-                      c->engine->shutting_down_, c->abort_mp);
-                  if (c->task_limiter) {
-                    c->task_limiter->Consume(static_cast<int64_t>(to_write),
-                                             c->stop_ctrl->stopped,
-                                             c->engine->shutting_down_,
-                                             c->abort_mp);
-                  }
-
-                  int64_t now = NowMs();
-                  bool do_emit = false;
-                  bool do_meta = false;
-                  std::vector<ChunkRecord> snap_chunks;
-                  double speed = 0.0;
-                  {
-                    std::lock_guard<std::mutex> lk(*c->mp_mu);
-                    c->chunk->downloaded_bytes = c->local_chunk_dl;
-                    int64_t elapsed = now - *c->last_emit_ms;
-                    if (elapsed >= c->interval_ms) {
-                      int64_t delta = tot_now - *c->last_emit_bytes;
-                      double inst =
-                          elapsed > 0
-                              ? (static_cast<double>(delta) * 1000.0 / elapsed)
-                              : 0.0;
-                      *c->smoothed_speed =
-                          *c->smoothed_speed <= 0.0
-                              ? inst
-                              : (*c->smoothed_speed * 0.65 + inst * 0.35);
-                      speed = *c->smoothed_speed;
-                      *c->last_emit_ms = now;
-                      *c->last_emit_bytes = tot_now;
-                      snap_chunks = c->state->chunks;
-                      do_emit = true;
-                    }
-                    if (!c->stop_ctrl->delete_partial_on_exit.load() &&
-                        (now - *c->last_meta_ms >= 1000 ||
-                         tot_now - *c->last_meta_bytes >= 512 * 1024)) {
-                      *c->last_meta_ms = now;
-                      *c->last_meta_bytes = tot_now;
-                      do_meta = true;
-                    }
-                  }
-                  if (do_meta && !c->stop_ctrl->delete_partial_on_exit.load()) {
-                    std::lock_guard<std::mutex> lk(*c->mp_mu);
-                    if (!c->stop_ctrl->delete_partial_on_exit.load()) {
-                      WriteSidecarMetadata(c->save_path, *c->state);
-                    }
-                  }
-                  if (do_emit) {
-                    int64_t rem_ms =
-                        (c->state->total_bytes > tot_now && speed > 1.0)
-                            ? static_cast<int64_t>(
-                                  (c->state->total_bytes - tot_now) * 1000.0 /
-                                  speed)
-                            : -1;
-                    c->engine->UpdateProgressFromWorker(
-                        c->task_id, tot_now, c->state->total_bytes, speed,
-                        rem_ms, true, static_cast<int>(snap_chunks.size()),
-                        c->active_chunks->load(), &snap_chunks);
-                  }
-                  return total;
                 };
 
                 auto xfer_cb = +[](void* clientp, curl_off_t, curl_off_t,
                                    curl_off_t, curl_off_t) -> int {
-                  auto* c = static_cast<ChunkCurlContext*>(clientp);
-                  return (c->stop_ctrl->stopped.load() ||
-                          c->engine->shutting_down_.load() ||
-                          c->abort_mp->load())
-                             ? 1
-                             : 0;
+                  try {
+                    auto* c = static_cast<ChunkCurlContext*>(clientp);
+                    return (c->stop_ctrl->stopped.load() ||
+                            c->engine->shutting_down_.load() ||
+                            c->abort_mp->load())
+                               ? 1
+                               : 0;
+                  } catch (...) {
+                    return 1;
+                  }
                 };
 
                 curl_easy_setopt(curl, CURLOPT_HEADERFUNCTION, header_cb);
@@ -2034,6 +2106,14 @@ class LinuxDownloaderEngine {
         err_recoverable = mp_err_rec;
         return false;
       }
+      for (const auto& c : state.chunks) {
+        if (!c.IsCompleted()) {
+          err_code = "network_error";
+          err_msg = "Incomplete multipart chunks";
+          err_recoverable = true;
+          return false;
+        }
+      }
       return true;
     };
 
@@ -2052,6 +2132,17 @@ class LinuxDownloaderEngine {
       err_code = "network_error";
       err_msg.clear();
       err_recoverable = true;
+
+      if (snap.requires_unmetered_network) {
+        GNetworkMonitor* monitor = g_network_monitor_get_default();
+        if (monitor && g_network_monitor_get_network_metered(monitor)) {
+          err_code = "unmetered_network_required";
+          err_msg = "Unmetered network is required";
+          err_recoverable = true;
+          ok = false;
+          break;
+        }
+      }
 
       if (!can_multipart) {
         ok = run_single_stream_curl();
@@ -2082,33 +2173,37 @@ class LinuxDownloaderEngine {
                 ProbeHeaderContext pctx;
                 auto hcb = +[](char* buf, size_t sz, size_t n,
                                void* ud) -> size_t {
-                  auto* p = static_cast<ProbeHeaderContext*>(ud);
-                  std::string line(buf, sz * n);
-                  if (line.rfind("HTTP/", 0) == 0) {
-                    p->accept_ranges.clear();
-                    p->etag.clear();
-                    p->last_modified.clear();
-                    p->content_length = -1;
-                    return sz * n;
-                  }
-                  auto colon = line.find(':');
-                  if (colon != std::string::npos) {
-                    std::string k = AsciiLower(Trim(line.substr(0, colon)));
-                    std::string v = Trim(line.substr(colon + 1));
-                    if (k == "accept-ranges") {
-                      p->accept_ranges = AsciiLower(v);
-                    } else if (k == "etag") {
-                      p->etag = v;
-                    } else if (k == "last-modified") {
-                      p->last_modified = v;
-                    } else if (k == "content-length") {
-                      int64_t cl = -1;
-                      if (DownloadFileHelper::TryParseInt64(v, &cl)) {
-                        p->content_length = cl;
+                  try {
+                    auto* p = static_cast<ProbeHeaderContext*>(ud);
+                    std::string line(buf, sz * n);
+                    if (line.rfind("HTTP/", 0) == 0) {
+                      p->accept_ranges.clear();
+                      p->etag.clear();
+                      p->last_modified.clear();
+                      p->content_length = -1;
+                      return sz * n;
+                    }
+                    auto colon = line.find(':');
+                    if (colon != std::string::npos) {
+                      std::string k = AsciiLower(Trim(line.substr(0, colon)));
+                      std::string v = Trim(line.substr(colon + 1));
+                      if (k == "accept-ranges") {
+                        p->accept_ranges = AsciiLower(v);
+                      } else if (k == "etag") {
+                        p->etag = v;
+                      } else if (k == "last-modified") {
+                        p->last_modified = v;
+                      } else if (k == "content-length") {
+                        int64_t cl = -1;
+                        if (DownloadFileHelper::TryParseInt64(v, &cl)) {
+                          p->content_length = cl;
+                        }
                       }
                     }
+                    return sz * n;
+                  } catch (...) {
+                    return 0;
                   }
-                  return sz * n;
                 };
                 curl_easy_setopt(curl, CURLOPT_HEADERFUNCTION, hcb);
                 curl_easy_setopt(curl, CURLOPT_HEADERDATA, &pctx);
@@ -2176,109 +2271,119 @@ class LinuxDownloaderEngine {
 
                 auto hcb = +[](char* buf, size_t sz, size_t n,
                                void* ud) -> size_t {
-                  auto* p = static_cast<ProbeHeaderContext*>(ud);
-                  std::string line(buf, sz * n);
-                  if (line.rfind("HTTP/", 0) == 0) {
-                    std::istringstream iss(line);
-                    std::string proto;
-                    iss >> proto >> p->status_code;
-                    p->content_range.clear();
-                    p->etag.clear();
-                    p->last_modified.clear();
-                    p->content_type.clear();
-                    p->content_length = -1;
-                  } else {
-                    auto colon = line.find(':');
-                    if (colon != std::string::npos) {
-                      std::string k = AsciiLower(Trim(line.substr(0, colon)));
-                      std::string v = Trim(line.substr(colon + 1));
-                      if (k == "content-range") {
-                        p->content_range = v;
-                      } else if (k == "etag") {
-                        p->etag = v;
-                      } else if (k == "last-modified") {
-                        p->last_modified = v;
-                      } else if (k == "content-type") {
-                        p->content_type = v;
-                      } else if (k == "content-length") {
-                        int64_t cl = -1;
-                        if (DownloadFileHelper::TryParseInt64(v, &cl)) {
-                          p->content_length = cl;
+                  try {
+                    auto* p = static_cast<ProbeHeaderContext*>(ud);
+                    std::string line(buf, sz * n);
+                    if (line.rfind("HTTP/", 0) == 0) {
+                      std::istringstream iss(line);
+                      std::string proto;
+                      iss >> proto >> p->status_code;
+                      p->content_range.clear();
+                      p->etag.clear();
+                      p->last_modified.clear();
+                      p->content_type.clear();
+                      p->content_length = -1;
+                    } else {
+                      auto colon = line.find(':');
+                      if (colon != std::string::npos) {
+                        std::string k = AsciiLower(Trim(line.substr(0, colon)));
+                        std::string v = Trim(line.substr(colon + 1));
+                        if (k == "content-range") {
+                          p->content_range = v;
+                        } else if (k == "etag") {
+                          p->etag = v;
+                        } else if (k == "last-modified") {
+                          p->last_modified = v;
+                        } else if (k == "content-type") {
+                          p->content_type = v;
+                        } else if (k == "content-length") {
+                          int64_t cl = -1;
+                          if (DownloadFileHelper::TryParseInt64(v, &cl)) {
+                            p->content_length = cl;
+                          }
                         }
                       }
                     }
+                    return sz * n;
+                  } catch (...) {
+                    return 0;
                   }
-                  return sz * n;
                 };
                 auto wcb = +[](char* ptr, size_t sz, size_t n,
                                void* ud) -> size_t {
                   auto* p = static_cast<ProbeHeaderContext*>(ud);
-                  if ((p->stop_flag && p->stop_flag->load()) ||
-                      (p->engine && p->engine->shutting_down_.load())) {
-                    return 0;
-                  }
-                  if (p->status_code == 200) {
-                    if (!p->fallback_allowed) return 0;
-                    if (!p->reuse_200) {
-                      if (p->check_disk && p->content_length > 0 &&
-                          !HasEnoughDiskSpace(p->save_dir, p->content_length)) {
-                        p->disk_space_error = true;
-                        return 0;
+                  try {
+                    if ((p->stop_flag && p->stop_flag->load()) ||
+                        (p->engine && p->engine->shutting_down_.load())) {
+                      return 0;
+                    }
+                    if (p->status_code == 200) {
+                      if (!p->fallback_allowed) return 0;
+                      if (!p->reuse_200) {
+                        if (p->check_disk && p->content_length > 0 &&
+                            !HasEnoughDiskSpace(p->save_dir,
+                                                p->content_length)) {
+                          p->disk_space_error = true;
+                          return 0;
+                        }
+                        DeleteSidecarFiles(p->save_path);
+                        p->stream_reuse_ofs->open(
+                            p->part_path, std::ios::binary | std::ios::trunc);
+                        if (!p->stream_reuse_ofs->is_open()) {
+                          p->write_error = true;
+                          return 0;
+                        }
+                        p->reuse_200 = true;
                       }
-                      DeleteSidecarFiles(p->save_path);
-                      p->stream_reuse_ofs->open(
-                          p->part_path, std::ios::binary | std::ios::trunc);
-                      if (!p->stream_reuse_ofs->is_open()) {
+                      const size_t total = sz * n;
+                      p->stream_reuse_ofs->write(
+                          ptr, static_cast<std::streamsize>(total));
+                      if (!p->stream_reuse_ofs->good()) {
                         p->write_error = true;
                         return 0;
                       }
-                      p->reuse_200 = true;
-                    }
-                    const size_t total = sz * n;
-                    p->stream_reuse_ofs->write(
-                        ptr, static_cast<std::streamsize>(total));
-                    if (!p->stream_reuse_ofs->good()) {
-                      p->write_error = true;
-                      return 0;
-                    }
-                    p->downloaded += static_cast<int64_t>(total);
-                    if (p->engine) {
-                      p->engine->global_bandwidth_limiter_.Consume(
-                          static_cast<int64_t>(total), *p->stop_flag,
-                          p->engine->shutting_down_);
-                    }
-                    if (p->task_limiter) {
-                      p->task_limiter->Consume(static_cast<int64_t>(total),
-                                               *p->stop_flag,
-                                               p->engine->shutting_down_);
-                    }
-                    int64_t now = NowMs();
-                    int64_t elapsed = now - p->last_emit_ms;
-                    if (p->engine && elapsed >= p->interval_ms) {
-                      int64_t delta = p->downloaded - p->last_emit_bytes;
-                      double inst = elapsed > 0
-                                        ? (static_cast<double>(delta) * 1000.0 /
+                      p->downloaded += static_cast<int64_t>(total);
+                      if (p->engine) {
+                        p->engine->global_bandwidth_limiter_.Consume(
+                            static_cast<int64_t>(total), *p->stop_flag,
+                            p->engine->shutting_down_);
+                      }
+                      if (p->task_limiter) {
+                        p->task_limiter->Consume(static_cast<int64_t>(total),
+                                                 *p->stop_flag,
+                                                 p->engine->shutting_down_);
+                      }
+                      int64_t now = NowMs();
+                      int64_t elapsed = now - p->last_emit_ms;
+                      if (p->engine && elapsed >= p->interval_ms) {
+                        int64_t delta = p->downloaded - p->last_emit_bytes;
+                        double inst =
+                            elapsed > 0 ? (static_cast<double>(delta) * 1000.0 /
                                            elapsed)
                                         : 0.0;
-                      p->smoothed_speed =
-                          p->smoothed_speed <= 0.0
-                              ? inst
-                              : (p->smoothed_speed * 0.65 + inst * 0.35);
-                      int64_t rem =
-                          (p->content_length > p->downloaded &&
-                           p->smoothed_speed > 1.0)
-                              ? static_cast<int64_t>(
-                                    (p->content_length - p->downloaded) *
-                                    1000.0 / p->smoothed_speed)
-                              : -1;
-                      p->engine->UpdateProgressFromWorker(
-                          p->task_id, p->downloaded, p->content_length,
-                          p->smoothed_speed, rem, false, 1, 1);
-                      p->last_emit_ms = now;
-                      p->last_emit_bytes = p->downloaded;
+                        p->smoothed_speed =
+                            p->smoothed_speed <= 0.0
+                                ? inst
+                                : (p->smoothed_speed * 0.65 + inst * 0.35);
+                        int64_t rem =
+                            (p->content_length > p->downloaded &&
+                             p->smoothed_speed > 1.0)
+                                ? static_cast<int64_t>(
+                                      (p->content_length - p->downloaded) *
+                                      1000.0 / p->smoothed_speed)
+                                : -1;
+                        p->engine->UpdateProgressFromWorker(
+                            p->task_id, p->downloaded, p->content_length,
+                            p->smoothed_speed, rem, false, 1, 1);
+                        p->last_emit_ms = now;
+                        p->last_emit_bytes = p->downloaded;
+                      }
                     }
+                    return sz * n;
+                  } catch (...) {
+                    p->write_error = true;
+                    return 0;
                   }
-                  return sz * n;
                 };
 
                 curl_easy_setopt(curl, CURLOPT_HEADERFUNCTION, hcb);
@@ -2431,12 +2536,11 @@ class LinuxDownloaderEngine {
     args_storage.push_back("1");
     args_storage.push_back("--speed-time");
     args_storage.push_back(std::to_string(std::max(1, read_ms / 1000)));
-    if (!user_agent.empty()) {
+    if (!user_agent.empty() && !HasCrLf(user_agent)) {
       args_storage.push_back("--user-agent");
       args_storage.push_back(user_agent);
     }
-    for (const auto& kv : snap.headers) {
-      if (AsciiLower(kv.first) == "user-agent") continue;
+    for (const auto& kv : MergeSanitizedHeaders(snap.headers, {})) {
       args_storage.push_back("-H");
       args_storage.push_back(kv.first + ": " + kv.second);
     }
@@ -2579,8 +2683,6 @@ class LinuxDownloaderEngine {
           return;
         }
       }
-      std::error_code rm_ec;
-      fs::remove(dest_path, rm_ec);
       std::error_code rn_ec;
       fs::rename(part_path, dest_path, rn_ec);
       if (rn_ec) {

@@ -385,22 +385,26 @@ class XueHuaNaviteBackgroundDownloaderPlugin :
                     result.error("invalid_arguments", "Expected request map", null)
                     return
                 }
-                val record = createOrResetTaskFromRequest(args)
-                scheduleQueue()
-                result.success(synchronized(record) { record.toMap() })
+                executeControlAsync(result) {
+                    val record = createOrResetTaskFromRequest(args)
+                    scheduleQueue()
+                    synchronized(record) { record.toMap() }
+                }
             }
 
             "enqueueAll" -> {
                 val args = call.arguments as? Map<*, *>
                 val list = args?.get("requests") as? List<*> ?: emptyList<Any>()
-                val created = mutableListOf<Map<String, Any?>>()
-                for (item in list) {
-                    val reqMap = item as? Map<*, *> ?: continue
-                    val record = createOrResetTaskFromRequest(reqMap)
-                    created.add(synchronized(record) { record.toMap() })
+                executeControlAsync(result) {
+                    val created = mutableListOf<Map<String, Any?>>()
+                    for (item in list) {
+                        val reqMap = item as? Map<*, *> ?: continue
+                        val record = createOrResetTaskFromRequest(reqMap)
+                        created.add(synchronized(record) { record.toMap() })
+                    }
+                    scheduleQueue()
+                    created
                 }
-                scheduleQueue()
-                result.success(created)
             }
 
             "pause" -> {
@@ -940,13 +944,30 @@ class XueHuaNaviteBackgroundDownloaderPlugin :
 
         if (toStart.isNotEmpty()) {
             persistenceStore.persistTasks(tasks.values)
+            var rolledBackAny = false
             for ((record, control) in toStart) {
-                emitTaskUpdate(record)
-                notificationManager.updateTaskNotification(record)
-                val future = getWorkerPool().submit {
-                    taskExecutor.executeDownload(record, control)
+                try {
+                    val future = getWorkerPool().submit {
+                        taskExecutor.executeDownload(record, control)
+                    }
+                    control.future = future
+                    emitTaskUpdate(record)
+                    notificationManager.updateTaskNotification(record)
+                } catch (_: Exception) {
+                    synchronized(queueLock) {
+                        activeWorkers.remove(record.taskId, control)
+                    }
+                    synchronized(record) {
+                        if (record.status == "running") {
+                            record.status = if (detached.get()) "paused" else "queued"
+                            record.updatedAtMs = System.currentTimeMillis()
+                            rolledBackAny = true
+                        }
+                    }
                 }
-                control.future = future
+            }
+            if (rolledBackAny) {
+                persistenceStore.persistTasks(tasks.values)
             }
         }
         updateForegroundServiceState()

@@ -109,7 +109,18 @@ internal class XueHuaNaviteBackgroundDownloaderPluginTest {
         assertTrue(recordedEvents.isEmpty(), "Expected no FGS calls on cancel() when idle, got $recordedEvents")
 
         // enqueue() immediately after configure() must start FGS without any prior ACTION_STOP.
-        val enqueueResult = Mockito.mock(MethodChannel.Result::class.java)
+        val enqueueLatch = java.util.concurrent.CountDownLatch(1)
+        val enqueueResult = object : MethodChannel.Result {
+            override fun success(result: Any?) {
+                enqueueLatch.countDown()
+            }
+            override fun error(errorCode: String, errorMessage: String?, errorDetails: Any?) {
+                enqueueLatch.countDown()
+            }
+            override fun notImplemented() {
+                enqueueLatch.countDown()
+            }
+        }
         plugin.onMethodCall(
             MethodCall(
                 "enqueue",
@@ -123,6 +134,7 @@ internal class XueHuaNaviteBackgroundDownloaderPluginTest {
             ),
             enqueueResult
         )
+        assertTrue(enqueueLatch.await(5, java.util.concurrent.TimeUnit.SECONDS), "Timed out waiting for async enqueue")
         assertTrue(
             recordedEvents.isNotEmpty() && recordedEvents.first().startsWith("start:"),
             "Expected first FGS event to be start:, got $recordedEvents"

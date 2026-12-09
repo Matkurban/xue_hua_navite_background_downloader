@@ -280,11 +280,44 @@ std::vector<ChunkRecord> PlanChunks(int64_t total_bytes,
   return out;
 }
 
+int64_t SafeFileSize(const fs::path& path) {
+  std::error_code ec;
+  const auto sz = fs::file_size(path, ec);
+  return ec ? 0 : static_cast<int64_t>(sz);
+}
+
 std::string AsciiLower(std::string s) {
   std::transform(s.begin(), s.end(), s.begin(), [](unsigned char ch) {
     return static_cast<char>(std::tolower(ch));
   });
   return s;
+}
+
+bool HasCrLf(const std::string& s) {
+  return s.find('\r') != std::string::npos ||
+         s.find('\n') != std::string::npos;
+}
+
+std::map<std::string, std::string> MergeSanitizedHeaders(
+    const std::map<std::string, std::string>& base,
+    const std::map<std::string, std::string>& extra) {
+  std::map<std::string, std::string> merged;
+  auto upsert = [&](const std::string& key, const std::string& val) {
+    if (key.empty() || HasCrLf(key) || HasCrLf(val)) return;
+    const std::string lower = AsciiLower(key);
+    if (lower == "user-agent" || lower == "accept-encoding") return;
+    for (auto it = merged.begin(); it != merged.end();) {
+      if (AsciiLower(it->first) == lower) {
+        it = merged.erase(it);
+      } else {
+        ++it;
+      }
+    }
+    merged[key] = val;
+  };
+  for (const auto& kv : base) upsert(kv.first, kv.second);
+  for (const auto& kv : extra) upsert(kv.first, kv.second);
+  return merged;
 }
 
 bool ParseContentRange(const std::string& header,
@@ -993,7 +1026,7 @@ void XueHuaNaviteBackgroundDownloaderPlugin::SyncDownloadedBytesFromDiskLocked(
     rec->chunks.clear();
     return;
   }
-  rec->downloaded_bytes = static_cast<int64_t>(fs::file_size(part_path, ec));
+  rec->downloaded_bytes = SafeFileSize(part_path);
   if (rec->total_bytes > 0) {
     rec->progress =
         std::clamp(static_cast<double>(rec->downloaded_bytes) /
@@ -1092,18 +1125,19 @@ TaskRecord XueHuaNaviteBackgroundDownloaderPlugin::CreateOrResetTaskLocked(
     }
   }
 
-  rec.headers = default_headers_;
+  std::map<std::string, std::string> req_headers;
   auto hit = args.find(flutter::EncodableValue("headers"));
   if (hit != args.end() &&
       std::holds_alternative<flutter::EncodableMap>(hit->second)) {
     for (const auto& kv : std::get<flutter::EncodableMap>(hit->second)) {
       if (std::holds_alternative<std::string>(kv.first) &&
           std::holds_alternative<std::string>(kv.second)) {
-        rec.headers[std::get<std::string>(kv.first)] =
+        req_headers[std::get<std::string>(kv.first)] =
             std::get<std::string>(kv.second);
       }
     }
   }
+  rec.headers = MergeSanitizedHeaders(default_headers_, req_headers);
 
   auto mit = args.find(flutter::EncodableValue("metadata"));
   if (mit != args.end() &&
@@ -1425,7 +1459,7 @@ void XueHuaNaviteBackgroundDownloaderPlugin::RunDownloadWorker(
 
   if (fs::exists(dest_path, ec)) {
     if (snapshot.conflict_resolution == "skip") {
-      int64_t sz = static_cast<int64_t>(fs::file_size(dest_path, ec));
+      int64_t sz = SafeFileSize(dest_path);
       std::lock_guard<std::mutex> lock(state_mutex_);
       auto it = tasks_.find(task_id);
       if (it != tasks_.end() && it->second.status == "running") {
@@ -1474,10 +1508,7 @@ void XueHuaNaviteBackgroundDownloaderPlugin::RunDownloadWorker(
 
   if (check_disk && snapshot.has_expected_file_size &&
       snapshot.expected_file_size > 0) {
-    int64_t existing =
-        fs::exists(part_path, ec)
-            ? static_cast<int64_t>(fs::file_size(part_path, ec))
-            : 0;
+    int64_t existing = fs::exists(part_path, ec) ? SafeFileSize(part_path) : 0;
     int64_t required =
         (std::max<int64_t>)(0, snapshot.expected_file_size - existing);
     if (!HasEnoughDiskSpace(snapshot.save_directory, required)) {
@@ -1546,7 +1577,7 @@ void XueHuaNaviteBackgroundDownloaderPlugin::RunDownloadWorker(
           fs::remove(part_path, ec);
           DeleteSidecarFiles(snapshot.save_path);
         } else if (snapshot.allow_pause && fs::exists(part_path, ec)) {
-          existing_offset = static_cast<int64_t>(fs::file_size(part_path, ec));
+          existing_offset = SafeFileSize(part_path);
         }
         std::map<std::string, std::string> extra;
         if (existing_offset > 0) {
@@ -1616,6 +1647,26 @@ void XueHuaNaviteBackgroundDownloaderPlugin::RunDownloadWorker(
 
         const std::string got_etag = req->QueryHeader(L"ETag");
         const std::string got_lm = req->QueryHeader(L"Last-Modified");
+        if (is_partial) {
+          const bool validator_mismatch =
+              (!snapshot.etag.empty() && !got_etag.empty() &&
+               got_etag != snapshot.etag) ||
+              (snapshot.etag.empty() && !snapshot.last_modified.empty() &&
+               !got_lm.empty() && got_lm != snapshot.last_modified);
+          if (validator_mismatch) {
+            req->Close();
+            if (permit) connection_pool_.Release();
+            fs::remove(part_path, ec);
+            DeleteSidecarFiles(snapshot.save_path);
+            snapshot.etag.clear();
+            snapshot.last_modified.clear();
+            if (single_try == 0) continue;
+            err_code = "etag_mismatch";
+            err_msg = "Remote file changed during single-stream resume";
+            err_recoverable = false;
+            return false;
+          }
+        }
         const std::string got_ct = req->QueryHeader(L"Content-Type");
         const std::string got_ar = AsciiLower(req->QueryHeader(L"Accept-Ranges"));
         const bool server_supports_resume =
@@ -1642,9 +1693,7 @@ void XueHuaNaviteBackgroundDownloaderPlugin::RunDownloadWorker(
 
         if (check_disk && total_bytes > 0) {
           int64_t cur_sz =
-              (is_partial && fs::exists(part_path, ec))
-                  ? static_cast<int64_t>(fs::file_size(part_path, ec))
-                  : 0;
+              (is_partial && fs::exists(part_path, ec)) ? SafeFileSize(part_path) : 0;
           if (!HasEnoughDiskSpace(
                   snapshot.save_directory,
                   (std::max<int64_t>)(0, total_bytes - cur_sz))) {
@@ -1779,10 +1828,7 @@ void XueHuaNaviteBackgroundDownloaderPlugin::RunDownloadWorker(
   auto run_multipart_state = [&](SidecarMetadata state,
                                  bool allow_reset) -> bool {
     if (check_disk && state.total_bytes > 0) {
-      int64_t existing =
-          fs::exists(part_path, ec)
-              ? static_cast<int64_t>(fs::file_size(part_path, ec))
-              : 0;
+      int64_t existing = fs::exists(part_path, ec) ? SafeFileSize(part_path) : 0;
       int64_t required = (std::max<int64_t>)(0, state.total_bytes - existing);
       if (!HasEnoughDiskSpace(snapshot.save_directory, required)) {
         err_code = "insufficient_storage";
@@ -1808,7 +1854,7 @@ void XueHuaNaviteBackgroundDownloaderPlugin::RunDownloadWorker(
 
     const bool part_exists = fs::exists(part_path, ec);
     const int64_t current_part_size =
-        part_exists ? static_cast<int64_t>(fs::file_size(part_path, ec)) : 0;
+        part_exists ? SafeFileSize(part_path) : 0;
     if (part_exists && current_part_size > state.total_bytes) {
       if (!ResizeWindowsFile(part_path, state.total_bytes)) {
         err_code = "disk_error";
@@ -1902,6 +1948,18 @@ void XueHuaNaviteBackgroundDownloaderPlugin::RunDownloadWorker(
               part_path.c_str(), GENERIC_READ | GENERIC_WRITE,
               FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING,
               FILE_ATTRIBUTE_NORMAL, nullptr);
+          if (hChunkFile == INVALID_HANDLE_VALUE) {
+            {
+              std::lock_guard<std::mutex> lk(mp_mutex);
+              if (mp_err_code.empty()) {
+                mp_err_code = "disk_error";
+                mp_err_msg = "Failed to open partial file for chunk writing";
+                mp_err_rec = false;
+              }
+            }
+            abort_mp.store(true);
+            control->DisconnectAllRequests();
+          }
 
           int64_t local_chunk_dl = 0;
           {
@@ -2233,6 +2291,14 @@ void XueHuaNaviteBackgroundDownloaderPlugin::RunDownloadWorker(
       err_recoverable = mp_err_rec;
       return false;
     }
+    for (const auto& c : state.chunks) {
+      if (!c.IsCompleted()) {
+        err_code = "network_error";
+        err_msg = "Incomplete multipart chunks";
+        err_recoverable = true;
+        return false;
+      }
+    }
     return true;
   };
 
@@ -2443,10 +2509,7 @@ void XueHuaNaviteBackgroundDownloaderPlugin::RunDownloadWorker(
 
   if (completed_ok) {
     if (snapshot.has_expected_file_size && snapshot.expected_file_size > 0) {
-      int64_t actual =
-          fs::exists(part_path, ec)
-              ? static_cast<int64_t>(fs::file_size(part_path, ec))
-              : 0;
+      int64_t actual = fs::exists(part_path, ec) ? SafeFileSize(part_path) : 0;
       if (actual != snapshot.expected_file_size) {
         fs::remove(part_path, ec);
         DeleteSidecarFiles(snapshot.save_path);
@@ -2513,10 +2576,7 @@ void XueHuaNaviteBackgroundDownloaderPlugin::RunDownloadWorker(
     }
     DeleteSidecarFiles(snapshot.save_path);
 
-    int64_t final_size =
-        fs::exists(dest_path, ec)
-            ? static_cast<int64_t>(fs::file_size(dest_path, ec))
-            : 0;
+    int64_t final_size = fs::exists(dest_path, ec) ? SafeFileSize(dest_path) : 0;
 
     std::lock_guard<std::mutex> lock(state_mutex_);
     auto it = tasks_.find(task_id);
@@ -2839,7 +2899,15 @@ XueHuaNaviteBackgroundDownloaderPlugin::GetDefaultDownloadDirectory() const {
     result = WideToUtf8(raw_path);
     CoTaskMemFree(raw_path);
   } else {
-    result = fs::temp_directory_path().u8string();
+    std::error_code tmp_ec;
+    fs::path tmp = fs::temp_directory_path(tmp_ec);
+    if (tmp_ec || tmp.empty()) {
+      tmp = fs::current_path(tmp_ec);
+    }
+    if (tmp_ec || tmp.empty()) {
+      tmp = fs::path(".");
+    }
+    result = tmp.u8string();
   }
   fs::path dir = fs::u8path(result) / "XueHuaDownloads";
   std::error_code ec;
